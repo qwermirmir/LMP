@@ -182,12 +182,12 @@ end
 
 # Builds the delta buffers of backward_and_gradient! from one forward pass.
 # The body of the model is the run of layers whose outputs have as many
-# fields as u[4]; the tail is everything from the first layer after the body
+# fields as u[3] (the output of layer 2); the tail is everything after the body
 # to the loss.
 function _backward_buffer_setup!(layers, D, depth::Int)
     u, _ = forward_propagation(layers, D, D)
 
-    body_size = length(u[min(4, depth)])
+    body_size = length(u[min(3, depth)])
 
     # Tail layers get their own delta buffers.
     delta_tail = Dict{Int,Any}(depth-1 => deepcopy(u[depth]))
@@ -362,7 +362,7 @@ function _checkpointed_buffer_setup!(layers, D, depth::Int)
     fill!(u, nothing)
     u[1] = [D]
 
-    body_idx = min(4, depth)
+    body_idx = min(3, depth)
     body_size = nothing
     delta_tail = Dict{Int,Any}()
     transition_j = nothing
@@ -391,6 +391,12 @@ function _checkpointed_buffer_setup!(layers, D, depth::Int)
             end
         end
 
+        # With no width transition, the final layer's input is still needed
+        # for the body buffers after the forward activations are released.
+        if i == depth - 1 && transition_j === nothing
+            transition_input = deepcopy(u[i])
+        end
+
         if i > 1
             _clear_layer_forward_cache!(layers[i-1])
             u[i] = nothing
@@ -399,7 +405,6 @@ function _checkpointed_buffer_setup!(layers, D, depth::Int)
 
     if transition_j === nothing
         transition_j = depth - 1
-        transition_input = deepcopy(u[depth-1])
         delta_tail[depth-1] = deepcopy(u[depth])
     elseif !haskey(delta_tail, depth - 1)
         delta_tail[depth-1] = deepcopy(u[depth])

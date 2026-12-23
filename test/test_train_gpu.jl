@@ -75,14 +75,19 @@ end
             (:raw, (; gauge_paths=[raw_path], test_paths=[raw_path], gauge_format=:raw)),
             (:jld2, (; gauge_paths=[jld2_path], test_paths=[jld2_path], gauge_format=:jld2)))
         log = tempname() * ".log"
-        train(Adam(1.0e-3), gpu_golden_layers(), source.gauge_paths, gpu_gauge_template(),
-              TRAIN_PARAMS; epochs=1, logfile=log, test_paths=source.test_paths,
-              test_interval=1, gauge_format=source.gauge_format)
+        curves = []
+        history = train(Adam(1.0e-3), gpu_golden_layers(), source.gauge_paths, gpu_gauge_template(),
+                        TRAIN_PARAMS; epochs=1, logfile=log, test_paths=source.test_paths,
+                        test_interval=1, gauge_format=source.gauge_format,
+                        on_loss_plot=curve -> push!(curves, curve))
         test_losses = [parse(Float64, match(r"Test Loss: ([-+0-9.eE]+)", line).captures[1])
                        for line in eachline(log) if occursin("[Test]", line)]
         rm(log)
         @test length(test_losses) == 1
         @test isapprox(test_losses[1], golden[2]; rtol=1.0e-12)
+        curve = only(curves)
+        @test curve[1][1][:y] == history
+        @test curve[1][2][:y] == test_losses
     end
 
     @testset "checkpoints written during training" begin

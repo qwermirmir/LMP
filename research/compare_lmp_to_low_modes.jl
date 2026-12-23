@@ -22,6 +22,11 @@ Base.@kwdef mutable struct ExperimentConfig
     kappa::Float64 = 0.157
     nev::Int = 6
     eig_tol::Float64 = 1e-10
+    eigensolver::Symbol = :inverse_subspace
+    oversample::Int = 6
+    inverse_solve_tol::Float64 = 1e-12
+    max_inverse_iters::Int = 100
+    max_inverse_solve_iters::Int = 20_000
     subspace_dim::Int = 160
     keep_dim::Int = 48
     max_restarts::Int = 200
@@ -39,6 +44,7 @@ Base.@kwdef mutable struct ExperimentConfig
     pes::NTuple{4,Int} = (4, 4, 4, 4)
     smoke::Bool = false
     print_settings_only::Bool = false
+    reuse_eigensystems::Bool = false
 end
 
 default_config() = ExperimentConfig()
@@ -54,12 +60,17 @@ settings_path(cfg::ExperimentConfig) = joinpath(
     cfg.output_root, "diagnostics", "lmp_low_mode_similarity_cfg401_cfg405_k157", "settings.txt")
 
 function validate_config(cfg::ExperimentConfig; require_files::Bool=true)
-    cfg.config_ids == [401, 405] || cfg.smoke ||
-        throw(ArgumentError("full run requires configurations 401 and 405"))
+    !isempty(cfg.config_ids) && all(id -> id in (401, 405), cfg.config_ids) ||
+        throw(ArgumentError("configurations must be a nonempty subset of 401 and 405"))
     cfg.kappa == 0.157 || throw(ArgumentError("this comparison is fixed at kappa=0.157"))
     0 < cfg.nev <= cfg.keep_dim < cfg.subspace_dim ||
         throw(ArgumentError("need 0 < nev <= keep_dim < subspace_dim"))
     cfg.eig_tol > 0 || throw(ArgumentError("eig_tol must be positive"))
+    cfg.eigensolver == :inverse_subspace ||
+        throw(ArgumentError("eigensolver must be :inverse_subspace"))
+    cfg.oversample > 0 || throw(ArgumentError("oversample must be positive"))
+    cfg.inverse_solve_tol < cfg.eig_tol ||
+        throw(ArgumentError("inverse solve tolerance must be tighter than eig tolerance"))
     cfg.cuda_visible_devices == "1" ||
         throw(ArgumentError("physical GPU 1 is required, got $(cfg.cuda_visible_devices)"))
     if require_files
@@ -86,10 +97,14 @@ function settings_text(cfg::ExperimentConfig)
     println(io, "  operator            = D' * D")
     println(io, "  Wilson kappa        = ", cfg.kappa)
     println(io, "  modes               = ", cfg.nev)
-    println(io, "  relative eig tol    = ", cfg.eig_tol)
-    println(io, "  Krylov dimensions   = subspace $(cfg.subspace_dim), keep $(cfg.keep_dim)")
-    println(io, "  maximum restarts    = ", cfg.max_restarts)
+    println(io, "  absolute eig tol    = ", cfg.eig_tol)
+    println(io, "  eigensolver         = inverse subspace iteration")
+    println(io, "  initial subspace    = $(cfg.nev) LMP + $(cfg.oversample) random vectors")
+    println(io, "  inverse solve tol   = ", cfg.inverse_solve_tol)
+    println(io, "  maximum inverse iters = ", cfg.max_inverse_iters)
+    println(io, "  maximum CG iters    = ", cfg.max_inverse_solve_iters)
     println(io, "  RNG seed            = ", cfg.rng_seed)
+    println(io, "  reuse eigensystems   = ", cfg.reuse_eigensystems)
     println(io, "  checkpoint training = kappa 0.158, 16000 steps")
     println(io, "  LMP architecture    = max_len $(cfg.max_len), num_eig $(cfg.nev), block_r $(cfg.block_r)")
     println(io, "  checkpoint          = ", cfg.checkpoint)
@@ -169,6 +184,124 @@ function eigenpair_stats!(r, Aq, D, tmp, q, lambda)
     absolute = field_norm(r)
     relative = absolute / max(aq_norm, eps(Float64))
     return (; absolute, relative, aq_norm)
+end
+
+function cg_dagdiracdirac!(
+        x, D, b, tmp, r, p, Ap;
+        tol::Float64=1e-12,
+        maxiter::Int=20_000)
+    clear_fermion!(x)
+    copy_field!(r, b)
+    copy_field!(p, r)
+    rr = max(real(inner_product(r, r)), 0.0)
+    rr0 = max(rr, eps(Float64))
+    rr <= tol^2 * rr0 && return (; iterations=0, relative_residual=0.0)
+
+    for iter in 1:maxiter
+        apply_dagdiracdirac!(Ap, D, tmp, p)
+        pAp = real(inner_product(p, Ap))
+        pAp > 0 || error("D' * D CG breakdown: p'Ap=$pAp")
+        alpha = rr / pAp
+        axpby!(alpha, p, 1, x)
+        axpby!(-alpha, Ap, 1, r)
+        rr_new = max(real(inner_product(r, r)), 0.0)
+        rel = sqrt(rr_new / rr0)
+        rel <= tol && return (; iterations=iter, relative_residual=rel)
+        beta = rr_new / rr
+        axpby!(1, r, beta, p)
+        rr = rr_new
+    end
+    return (; iterations=maxiter, relative_residual=sqrt(rr / rr0))
+end
+
+function compute_low_modes_inverse!(
+        problem,
+        initial_vectors;
+        nev::Int=length(initial_vectors),
+        eig_tol::Float64=1e-10,
+        solve_tol::Float64=1e-12,
+        max_inverse_iters::Int=100,
+        max_solve_iters::Int=20_000)
+    nvec = length(initial_vectors)
+    0 < nev <= nvec || throw(ArgumentError("need 0 < nev <= number of initial vectors"))
+    X = [similar(problem.x) for _ in 1:nvec]
+    work = [similar(problem.x) for _ in 1:nvec]
+    AX = [similar(problem.x) for _ in 1:nvec]
+    rotated = [similar(problem.x) for _ in 1:nvec]
+    tmp = similar(problem.x)
+    residual = similar(problem.x)
+    cg_r = similar(problem.x)
+    cg_p = similar(problem.x)
+    cg_Ap = similar(problem.x)
+    values = zeros(Float64, nvec)
+    absolute_residuals = fill(Inf, nvec)
+    relative_residuals = fill(Inf, nvec)
+    solve_iterations = zeros(Int, nvec)
+    started = time()
+
+    for k in 1:nvec
+        copy_field!(X[k], initial_vectors[k])
+    end
+    orthonormalize_fields!(X)
+
+    converged = false
+    completed_iters = 0
+    for iter in 1:max_inverse_iters
+        completed_iters = iter
+        for k in 1:nvec
+            stats = cg_dagdiracdirac!(
+                work[k], problem.D, X[k], tmp, cg_r, cg_p, cg_Ap;
+                tol=solve_tol, maxiter=max_solve_iters)
+            solve_iterations[k] = stats.iterations
+            stats.relative_residual <= solve_tol || error(@sprintf(
+                "inverse solve %d did not converge: %.3e > %.3e after %d iterations",
+                k, stats.relative_residual, solve_tol, stats.iterations))
+        end
+        orthonormalize_fields!(work)
+
+        H = zeros(ComplexF64, nvec, nvec)
+        for j in 1:nvec
+            apply_dagdiracdirac!(AX[j], problem.D, tmp, work[j])
+            for i in 1:nvec
+                H[i, j] = inner_product(work[i], AX[j])
+            end
+        end
+        F = eigen(Hermitian((H + H') / 2))
+        order = sortperm(real.(F.values))
+        for k in 1:nvec
+            combine!(rotated[k], work, view(F.vectors, :, order[k]), nvec)
+            normalize_field!(rotated[k])
+        end
+        orthonormalize_fields!(rotated)
+        for k in 1:nvec
+            copy_field!(X[k], rotated[k])
+            apply_dagdiracdirac!(AX[k], problem.D, tmp, X[k])
+            values[k] = real(inner_product(X[k], AX[k]))
+            stats = eigenpair_stats!(residual, AX[k], problem.D, tmp, X[k], values[k])
+            absolute_residuals[k] = stats.absolute
+            relative_residuals[k] = stats.relative
+        end
+
+        maxabs = maximum(view(absolute_residuals, 1:nev))
+        maxrel = maximum(view(relative_residuals, 1:nev))
+        println(@sprintf(
+            "inverse iter %03d  max_absolute=%.3e  max_relative=%.3e  cg_steps=%s  elapsed=%.1fs  lambdas=%s",
+            iter, maxabs, maxrel, join(solve_iterations, ","), time() - started,
+            join((@sprintf("%.10e", values[k]) for k in 1:nev), ", ")))
+        flush(stdout)
+        if maxabs <= eig_tol
+            converged = true
+            break
+        end
+    end
+
+    return (;
+        vectors=X[1:nev], values=values[1:nev],
+        absolute_residuals=absolute_residuals[1:nev],
+        relative_residuals=relative_residuals[1:nev],
+        converged, completed_iters, solve_iterations=copy(solve_iterations),
+        seconds=time() - started,
+    )
 end
 
 function load_raw_problem(cfg::ExperimentConfig, id::Int)
@@ -329,8 +462,8 @@ end
 
 function save_eigensystem!(cfg, id, result, cpu_vectors, gauge_sha, checkpoint_sha)
     result.converged || error(@sprintf(
-        "cfg%d did not reach relative tolerance %.3e; best maximum was %.3e",
-        id, cfg.eig_tol, maximum(result.relative_residuals)))
+        "cfg%d did not reach absolute tolerance %.3e; best maximum was %.3e",
+        id, cfg.eig_tol, maximum(result.absolute_residuals)))
     path = eigensystem_path(cfg, id)
     mkpath(dirname(path))
     metadata = Dict{String,Any}(
@@ -339,9 +472,13 @@ function save_eigensystem!(cfg, id, result, cpu_vectors, gauge_sha, checkpoint_s
         "gauge_sha256" => gauge_sha, "checkpoint" => cfg.checkpoint,
         "checkpoint_sha256" => checkpoint_sha, "operator" => "DdagD",
         "kappa" => cfg.kappa, "nev" => cfg.nev, "eig_tol" => cfg.eig_tol,
-        "subspace_dim" => cfg.subspace_dim, "keep_dim" => cfg.keep_dim,
-        "max_restarts" => cfg.max_restarts, "best_restart" => result.best_restart,
-        "actual_dim" => result.actual_dim, "seconds" => result.seconds,
+        "eigensolver" => String(cfg.eigensolver),
+        "oversample" => cfg.oversample,
+        "inverse_solve_tol" => cfg.inverse_solve_tol,
+        "max_inverse_iters" => cfg.max_inverse_iters,
+        "max_inverse_solve_iters" => cfg.max_inverse_solve_iters,
+        "completed_inverse_iters" => result.completed_iters,
+        "actual_dim" => cfg.nev + cfg.oversample, "seconds" => result.seconds,
         "rng_seed" => cfg.rng_seed + id,
     )
     JLD2.save(path,
@@ -355,19 +492,112 @@ function save_eigensystem!(cfg, id, result, cpu_vectors, gauge_sha, checkpoint_s
     return path
 end
 
+function validate_eigensystem_metadata(metadata, cfg::ExperimentConfig, id::Int,
+                                       gauge_sha::AbstractString,
+                                       checkpoint_sha::AbstractString)
+    expected = (
+        "config_id" => id,
+        "gauge_sha256" => gauge_sha,
+        "checkpoint_sha256" => checkpoint_sha,
+        "operator" => "DdagD",
+        "kappa" => cfg.kappa,
+        "nev" => cfg.nev,
+    )
+    for (key, value) in expected
+        get(metadata, key, nothing) == value ||
+            error("eigensystem metadata mismatch for $key: " *
+                  "stored=$(get(metadata, key, nothing)), expected=$value")
+    end
+    return metadata
+end
+
+function load_validated_eigensystem(cfg::ExperimentConfig, id::Int, checkpoint_sha)
+    path = eigensystem_path(cfg, id)
+    isfile(path) || error("validated eigensystem not found: $path")
+    gauge_sha = file_sha256(gauge_path(cfg, id))
+    data = JLD2.load(path)
+    metadata = data["metadata"]
+    validate_eigensystem_metadata(metadata, cfg, id, gauge_sha, checkpoint_sha)
+    absolute_residuals = Vector{Float64}(data["absolute_residuals"])
+    maximum(absolute_residuals) <= cfg.eig_tol || error(@sprintf(
+        "cfg%d stored eigensystem exceeds absolute tolerance: %.3e > %.3e",
+        id, maximum(absolute_residuals), cfg.eig_tol))
+    vectors = data["eigenvectors"]
+    length(vectors) == cfg.nev ||
+        error("cfg$id stored $(length(vectors)) eigenvectors, expected $(cfg.nev)")
+    return (;
+        vectors,
+        values=Vector{Float64}(data["eigenvalues"]),
+        absolute_residuals,
+        relative_residuals=Vector{Float64}(data["relative_residuals"]),
+        converged=true,
+        seconds=Float64(get(metadata, "seconds", NaN)),
+        completed_iters=Int(get(metadata, "completed_inverse_iters", 0)),
+    )
+end
+
+function revalidate_eigensystem!(problem, result, eig_tol)
+    gpu_vectors = [similar(problem.x) for _ in result.vectors]
+    Aq = similar(problem.x)
+    tmp = similar(problem.x)
+    residual = similar(problem.x)
+    absolute_residuals = zeros(Float64, length(gpu_vectors))
+    relative_residuals = zeros(Float64, length(gpu_vectors))
+    for k in eachindex(gpu_vectors)
+        LatticeDiracOperators.substitute_fermion!(gpu_vectors[k], result.vectors[k])
+        stats = eigenpair_stats!(
+            residual, Aq, problem.D, tmp, gpu_vectors[k], result.values[k])
+        absolute_residuals[k] = stats.absolute
+        relative_residuals[k] = stats.relative
+    end
+    maximum(absolute_residuals) <= eig_tol || error(@sprintf(
+        "direct DdagD revalidation failed: %.3e > %.3e",
+        maximum(absolute_residuals), eig_tol))
+    return merge(result, (; absolute_residuals, relative_residuals))
+end
+
+function compare_one_reusing!(cfg, id, checkpoint_sha)
+    result = load_validated_eigensystem(cfg, id, checkpoint_sha)
+    problem = load_raw_problem(cfg, id)
+    result = revalidate_eigensystem!(problem, result, cfg.eig_tol)
+    learned_fields = load_lmp_vectors(problem, cfg)
+    exact_matrix, _ = fields_to_matrix(result.vectors)
+    learned_matrix, _ = fields_to_matrix(learned_fields)
+    similarity = subspace_similarity(exact_matrix, learned_matrix)
+    mode_capture = per_mode_capture(exact_matrix, learned_matrix)
+    println(@sprintf(
+        "cfg%d reused  max_absolute=%.3e  mean_capture=%.8f  worst_capture=%.8f  max_angle=%.4f deg",
+        id, maximum(result.absolute_residuals), similarity.mean_capture,
+        similarity.worst_capture, maximum(similarity.principal_angles_deg)))
+    flush(stdout)
+    return (; id, result, exact_matrix, learned_matrix, similarity, mode_capture)
+end
+
 function compare_one!(cfg, id, checkpoint_sha)
     Random.seed!(cfg.rng_seed + id)
     CUDA.seed!(cfg.rng_seed + id)
     gauge_sha = file_sha256(gauge_path(cfg, id))
     println("\nconfiguration $id  gauge sha256=$gauge_sha")
     problem = load_raw_problem(cfg, id)
-    result = compute_low_modes!(problem, cfg)
+    learned_fields = load_lmp_vectors(problem, cfg)
+    initial_fields = collect(learned_fields)
+    for _ in 1:cfg.oversample
+        v = similar(problem.x)
+        gauss_distribution_fermion!(v)
+        push!(initial_fields, v)
+    end
+    result = compute_low_modes_inverse!(
+        problem, initial_fields;
+        nev=cfg.nev,
+        eig_tol=cfg.eig_tol,
+        solve_tol=cfg.inverse_solve_tol,
+        max_inverse_iters=cfg.max_inverse_iters,
+        max_solve_iters=cfg.max_inverse_solve_iters)
     result.converged || return (; id, result, exact_matrix=nothing, learned_matrix=nothing,
                                   similarity=nothing, mode_capture=nothing)
 
     exact_matrix, exact_cpu = fields_to_matrix(result.vectors)
     save_eigensystem!(cfg, id, result, exact_cpu, gauge_sha, checkpoint_sha)
-    learned_fields = load_lmp_vectors(problem, cfg)
     learned_matrix, _ = fields_to_matrix(learned_fields)
     similarity = subspace_similarity(exact_matrix, learned_matrix)
     mode_capture = per_mode_capture(exact_matrix, learned_matrix)
@@ -432,6 +662,8 @@ function parse_config(args)
     for arg in args
         if arg == "--smoke"
             cfg.smoke = true
+        elseif arg == "--reuse-eigensystems"
+            cfg.reuse_eigensystems = true
         elseif arg == "--print-settings-only"
             cfg.print_settings_only = true
         elseif startswith(arg, "--config-ids=")
@@ -457,7 +689,10 @@ function run_experiment(cfg::ExperimentConfig)
     checkpoint_sha = file_sha256(cfg.checkpoint)
     comparisons = Any[]
     for id in cfg.config_ids
-        push!(comparisons, compare_one!(cfg, id, checkpoint_sha))
+        comparison = cfg.reuse_eigensystems ?
+            compare_one_reusing!(cfg, id, checkpoint_sha) :
+            compare_one!(cfg, id, checkpoint_sha)
+        push!(comparisons, comparison)
     end
     cross_exact = if length(comparisons) == 2 && all(c -> c.exact_matrix !== nothing, comparisons)
         subspace_similarity(comparisons[1].exact_matrix, comparisons[2].exact_matrix)

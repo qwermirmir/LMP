@@ -3502,7 +3502,7 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
             coarse_norm(r_c)
         end
         _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
-        if β / b_norm < tol
+        if iszero(β) || β / b_norm < tol
             return finalize_solution!(x_c)
         end
 
@@ -3554,41 +3554,45 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
             end
             _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
 
-            j_final = j
-            if abs(H[j+1,j]) <= tol / 10
-                converged = true
-                break
-            end
-            _amg_profile_time!(profile, :coarse_mgs_normalize) do
-                V[j+1].data .= w_c.data ./ H[j+1,j]
-            end
-            if use_batched_arnoldi
-                view(arnoldi_basis, :, j + 1) .= V[j+1].data
-            end
-            _amg_count_flops!(flop_counter, 2 * ncoarse)
-
-            _amg_profile_time!(profile, :coarse_givens_update) do
+            # A small Arnoldi remainder limits basis expansion. Finish the
+            # current least-squares column before testing the residual.
+            remainder = H[j+1,j]
+            breakdown = abs(remainder) <= eps(Float64) * norm(view(H, 1:j, j))
+            rotated = _amg_profile_time!(profile, :coarse_givens_update) do
                 for i = 1:(j - 1)
                     tmp = -givens_s[i] * H[i,j] + givens_c[i] * H[i+1,j]
                     H[i,j] = conj(givens_c[i]) * H[i,j] + conj(givens_s[i]) * H[i+1,j]
                     H[i+1,j] = tmp
                 end
 
-                denom = sqrt(abs2(H[j,j]) + abs2(H[j+1,j]))
-                givens_s[j] = H[j+1,j] / denom
+                denom = hypot(abs(H[j,j]), abs(remainder))
+                iszero(denom) && return false
+                givens_s[j] = remainder / denom
                 givens_c[j] = H[j,j] / denom
                 gamma[j+1] = -givens_s[j] * gamma[j]
                 gamma[j] = conj(givens_c[j]) * gamma[j]
                 H[j,j] = denom
                 H[j+1,j] = zero(ComplexF64)
+                return true
             end
+            # A zero pivot adds no independent column. Keep the previous
+            # minimizer and check its residual at the restart boundary.
+            rotated || break
+            j_final = j
             _amg_count_flops!(flop_counter, 6 * j + 6)
 
+            breakdown && break
             if abs(gamma[j+1]) / b_norm < tol
                 converged = true
-                j_final = j
                 break
             end
+            _amg_profile_time!(profile, :coarse_mgs_normalize) do
+                V[j+1].data .= w_c.data ./ remainder
+            end
+            if use_batched_arnoldi
+                view(arnoldi_basis, :, j + 1) .= V[j+1].data
+            end
+            _amg_count_flops!(flop_counter, 2 * ncoarse)
         end
 
         # Back-substitution on the incrementally updated triangular GMRES system.
@@ -3624,8 +3628,7 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
             coarse_norm(r_c)
         end / b_norm
         _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
-        # println("res:$(res),iter:$(iter)")
-        if res < tol
+        if iszero(res) || res < tol
             return finalize_solution!(x_c)
         end
     end
@@ -4512,6 +4515,17 @@ Arguments:
 - `sap_schedule`: SAP block-list ordering. `:boundary8` uses the boundary-aware
   eight-stage DD-alphaAMG method-2 ordering; `:twocolor` keeps the older two-color
   red-black ordering.
+- `setup_initial`: initial phase applied to the random (or external) test
+  vectors before the adaptive updates. `:homogeneous` runs SAP/MR sweeps on
+  `D x = 0`; `:inverse` applies the SAP/MR stages `1:setup_sap_iters` as an
+  approximate inverse (Algorithm 4.1 of Frommer et al. 2014). By default it
+  follows `setup_mode` (`:direct_near_null` -> `:homogeneous`,
+  `:inverse_sap` -> `:inverse`).
+- `setup_update_guess`: initial guess of each adaptive V-cycle update in
+  `:inverse_sap` mode. `:zero` updates `v <- C v` (the inexact-deflation setup,
+  Algorithm 4.1 of Frommer et al. 2014); `:current` updates
+  `v <- v + C (v - D v)` (the DD-alphaAMG setup, their Algorithm 5.1). The
+  `:direct_near_null` update always starts from `v`.
 - `use_chirality`: follow the paper's chiral coarsening: split each prototype
   into upper/lower chiral components, yielding `2*Nv` coarse vectors. In this
   basis `P' * gamma5 = sigma3 * P'`, so the gamma5 factors cancel in the
@@ -4549,12 +4563,23 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                           setup_coarse_maxiter::Union{Nothing,Int}=nothing,
                           setup_coarse_restart::Union{Nothing,Int}=nothing,
                           sap_schedule::Union{Nothing,Symbol}=nothing,
+                          setup_initial::Union{Nothing,Symbol}=nothing,
+                          setup_update_guess::Symbol=:zero,
                           use_chirality::Bool=false,
                           precompute_coarse::Bool=true,
                           block_normalize::Bool=true,
                           smooth_external_vectors::Bool=true)
     _amg_validate_setup_mode(setup_mode)
     direct_mode = setup_mode == :direct_near_null
+    setup_initial = something(setup_initial, direct_mode ? :homogeneous : :inverse)
+    setup_initial in (:homogeneous, :inverse) || throw(ArgumentError(
+        "setup_initial must be :homogeneous or :inverse, got $setup_initial"))
+    homogeneous_initial = setup_initial == :homogeneous
+    setup_update_guess in (:zero, :current) || throw(ArgumentError(
+        "setup_update_guess must be :zero or :current, got $setup_update_guess"))
+    direct_mode && setup_update_guess != :zero && throw(ArgumentError(
+        "setup_update_guess applies to setup_mode=:inverse_sap; the direct " *
+        "near-null update always starts from the current vector"))
     setup_defaults = _amg_setup_defaults(setup_mode)
     vcycle_post_sap_iters = something(
         vcycle_post_sap_iters, setup_defaults.vcycle_post_sap_iters)
@@ -4615,14 +4640,14 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 block_steps = setup_block_solver == :mr ? setup_block_mr_steps : setup_block_gmres_steps
                 block_name = setup_block_solver == :mr ? "block-MR" : "block-GMRES"
                 if verbose
-                    if direct_mode
+                    if homogeneous_initial
                         println("  homogeneous-smoothing external test vectors with SAP ($(setup_sap_iters) sweeps, $(block_steps) $(block_name) steps)...")
                     else
                         println("  inverse-smoothing external test vectors with SAP stages 1:$(setup_sap_iters) ($(block_steps) $(block_name) steps per local block solve)...")
                     end
                 end
                 sap_setup = _amg_vector_setup(template, test_vectors, r, Nv_smooth)
-                if direct_mode
+                if homogeneous_initial
                     _amg_initial_direct_smooth!(test_vectors, D, sap_setup;
                                                 smoother=:sap,
                                                 niter=setup_sap_iters,
@@ -4641,14 +4666,14 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 end
             else
                 if verbose
-                    if direct_mode
+                    if homogeneous_initial
                         println("  homogeneous-smoothing external test vectors with MR ($nsmooth iterations)...")
                     else
                         println("  inverse-smoothing external test vectors with MR stages 1:$nsmooth...")
                     end
                 end
                 external_setup = _amg_vector_setup(template, test_vectors, r, Nv_smooth)
-                if direct_mode
+                if homogeneous_initial
                     _amg_initial_direct_smooth!(test_vectors, D, external_setup;
                                                 smoother=:mr,
                                                 niter=nsmooth)
@@ -4705,16 +4730,16 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 if setup_smoother == :sap
                     setup_block_steps = setup_block_solver == :mr ? setup_block_mr_steps : setup_block_gmres_steps
                     setup_block_name = setup_block_solver == :mr ? "block-MR" : "block-GMRES"
-                    if direct_mode
-                        println("  [direct near-null setup] Phase 1: homogeneous SAP ($(setup_sap_iters) sweeps, $(setup_block_steps) $(setup_block_name) steps)...")
+                    if homogeneous_initial
+                        println("  [$setup_label] Phase 1: homogeneous SAP ($(setup_sap_iters) sweeps, $(setup_block_steps) $(setup_block_name) steps)...")
                     else
-                        println("  [inverse-SAP setup] Phase 1: inverse SAP stages 1:$(setup_sap_iters) ($(setup_block_steps) $(setup_block_name) steps per local block solve)...")
+                        println("  [$setup_label] Phase 1: inverse SAP stages 1:$(setup_sap_iters) ($(setup_block_steps) $(setup_block_name) steps per local block solve)...")
                     end
                 else
-                    if direct_mode
-                        println("  [direct near-null setup] Phase 1: homogeneous MR ($nsmooth iterations)...")
+                    if homogeneous_initial
+                        println("  [$setup_label] Phase 1: homogeneous MR ($nsmooth iterations)...")
                     else
-                        println("  [inverse-SAP setup] Phase 1: inverse MR stages 1:$nsmooth...")
+                        println("  [$setup_label] Phase 1: inverse MR stages 1:$nsmooth...")
                     end
                 end
                 if vcycle_update_smoother == :sap
@@ -4727,7 +4752,7 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 println("  [$setup_label] adaptive coarse solve: tol=$(setup_coarse_tol), restart=$(setup_coarse_restart), max cycles=$(setup_coarse_maxiter)")
             end
             initial_steps = setup_smoother == :sap ? setup_sap_iters : nsmooth
-            if direct_mode
+            if homogeneous_initial
                 _amg_initial_direct_smooth!(test_vectors, D, sap_setup;
                                             smoother=setup_smoother,
                                             niter=initial_steps,
@@ -4782,7 +4807,14 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                             arnoldi_mode=:scalar,
                             fine_apply_counter=_setup_fine_apply_counter)
                     else
-                        updated = vcycle(D, test_vectors[v], cur_setup;
+                        rhs = test_vectors[v]
+                        if setup_update_guess == :current
+                            rhs = _amg_similar(test_vectors[v])
+                            _amg_mul_dirac!(rhs, D, test_vectors[v];
+                                            fine_apply_counter=_setup_fine_apply_counter)
+                            axpby!(1, test_vectors[v], -1, rhs)  # rhs = v - D v
+                        end
+                        updated = vcycle(D, rhs, cur_setup;
                                          pre_smooth=0,
                                          post_smooth=(vcycle_update_smoother == :sap ?
                                                       vcycle_post_sap_iters : vcycle_post_smooth),
@@ -4795,6 +4827,8 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                                          sap_odd_even=true,
                                          sap_schedule=sap_schedule,
                                          fine_apply_counter=_setup_fine_apply_counter)
+                        setup_update_guess == :current &&
+                            axpby!(1, test_vectors[v], 1, updated)  # v + C (v - D v)
                         LatticeDiracOperators.substitute_fermion!(test_vectors[v], updated)
                         normalize_fermion!(test_vectors[v])
                     end

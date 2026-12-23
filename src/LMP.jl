@@ -30,11 +30,10 @@ using Gaugefields
 using JLD2
 using LatticeDiracOperators
 using LinearAlgebra
+import Plots
 using Random
 using StaticArrays
 using TimerOutputs
-import PyPlot
-using PyPlot: plt
 
 # Functions from Base and the dependencies that LMP adds methods to.
 import Base: getindex, setindex!, size, length, ndims, broadcastable

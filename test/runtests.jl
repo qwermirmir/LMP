@@ -18,12 +18,16 @@ const CPU_TESTS = [
     "test_checkpoint.jl",
     "test_compat.jl",
     "test_paths.jl",
+    "test_backward_buffer_shapes.jl",
+    "test_pt_shared_input.jl",
+    "test_single_field_pt_model.jl",
     "subspace_similarity.jl",
     "ddalphaamg_setup_modes.jl",
     "gdlambda_amg.jl",
 ]
 
 const GPU_TESTS = [
+    "test_pt_shared_input_gpu.jl",
     "test_gpu_consistency.jl",
     "test_checkpoint_gpu.jl",
     "test_train_gpu.jl",

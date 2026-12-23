@@ -29,6 +29,10 @@ Keyword arguments:
   recompute the others in the backward pass (0 keeps all).
 - `gauge_preprocess!`: called on `U_template` after each load.
 - `logfile`, `run_metadata`: log file path and extra lines for its header.
+- `on_loss_plot`: receives the final Plots.jl figure. Defaults to `display` in
+  notebooks and graphical REPLs, and `nothing` in batch jobs. Pass `nothing`
+  to skip plotting or `p -> Plots.savefig(p, "loss.png")` to save the figure.
+  The loss axis is logarithmic when all plotted losses are positive.
 
 Set the environment variable `COARSE_LOSS_REFRESH_EVERY_FORWARD=true` to
 refresh the error vectors of a coarse-correction loss before every forward pass.
@@ -43,15 +47,17 @@ function train(opt::Opt, layers::Vector{T}, gauge_paths::Vector{String}, U_templ
                checkpoint_every::Int=0,
                checkpoint_fn=nothing,
                activation_checkpoint_interval::Int=0,
-               run_metadata=nothing) where {T<:Layer}
+               run_metadata=nothing,
+               on_loss_plot=_default_loss_plot_handler()) where {T<:Layer}
 
     depth = length(layers)
     N = gauge_format === :raw ? length(gauge_paths) : (gauge_cache === nothing ? length(gauge_paths) : length(gauge_cache))
     loss_history = Float64[]
+    test_steps = Int[]
     test_loss_history = Float64[]
     checkpointing = activation_checkpoint_interval > 0
 
-    # ---- Log file and loss plot ----
+    # ---- Log file ----
     if logfile === nothing
         logfile = "train_log_$(Libc.strftime("%Y-%m-%d_%H%M%S", time())).txt"
     end
@@ -69,18 +75,6 @@ function train(opt::Opt, layers::Vector{T}, gauge_paths::Vector{String}, U_templ
         println(text)
         println(log_io, text)
         flush(log_io)
-    end
-
-    fig, ax = plt.subplots()
-    ax.set_title("Loss Curve")
-    ax.set_xlabel("Step")
-    ax.set_ylabel("Loss")
-    line, = ax.plot([], [], "b-", linewidth=2)
-    test_line = nothing
-    if test_paths !== nothing
-        test_line, = ax.plot([], [], "r--", linewidth=2, label="test")
-        line.set_label("train")
-        ax.legend()
     end
 
     # ---- First configuration and the Dirac operator ----
@@ -218,13 +212,12 @@ function train(opt::Opt, layers::Vector{T}, gauge_paths::Vector{String}, U_templ
             end
         end
         test_loss = total / n_test
-        push!(test_loss_history, real(test_loss))
+        if on_loss_plot !== nothing
+            push!(test_steps, abs_step)
+            push!(test_loss_history, real(test_loss))
+        end
         metric_loss = batch == 1 ? test_loss : nothing
         log_line("  [Test] Step: $(abs_step), Epoch: $(epoch_text), Test Loss: $(test_loss)$(_loss_metrics_text(layers[end], metric_loss))")
-        if test_line !== nothing
-            test_line.set_xdata(test_interval:test_interval:(test_interval*length(test_loss_history)))
-            test_line.set_ydata(test_loss_history)
-        end
         return test_loss
     end
 
@@ -310,15 +303,31 @@ function train(opt::Opt, layers::Vector{T}, gauge_paths::Vector{String}, U_templ
     println(log_io, "=== Training finished: $(Libc.strftime("%Y-%m-%d %H:%M:%S", time())) ===")
     close(log_io)
 
-    line.set_xdata(1:length(loss_history))
-    line.set_ydata(loss_history)
-    ax.set_yscale("log")
-    ax.relim()
-    ax.autoscale_view()
-    fig.canvas.draw()
-    fig.canvas.flush_events()
+    if on_loss_plot !== nothing && !isempty(loss_history)
+        on_loss_plot(_training_loss_plot(loss_history, epoch_offset, test_steps, test_loss_history))
+    end
 
     return loss_history
+end
+
+function _default_loss_plot_handler()
+    gui = !Sys.islinux() || haskey(ENV, "DISPLAY") || haskey(ENV, "WAYLAND_DISPLAY")
+    return displayable("image/png") || (isinteractive() && gui) ? display : nothing
+end
+
+function _training_loss_plot(losses, epoch_offset, test_steps, test_losses)
+    steps = (epoch_offset + 1):(epoch_offset + length(losses))
+    yscale = all(>(0), losses) && all(>(0), test_losses) ? :log10 : :identity
+    curve = Plots.plot(steps, losses; title="Loss Curve", xlabel="Step", ylabel="Loss",
+                       yscale, color=:blue, linewidth=2,
+                       marker=length(losses) == 1 ? :circle : :none,
+                       label=isempty(test_losses) ? "" : "train")
+    if !isempty(test_losses)
+        Plots.plot!(curve, test_steps, test_losses; label="test", color=:red,
+                    linestyle=:dash, linewidth=2,
+                    marker=length(test_losses) == 1 ? :circle : :none)
+    end
+    return curve
 end
 
 # Index of the configuration used at a given step and batch position, counted
