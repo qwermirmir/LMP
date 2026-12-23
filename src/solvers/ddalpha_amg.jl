@@ -7,7 +7,7 @@ using LinearAlgebra
 using CUDA
 export DDalphaAMG_Setup, CoarseVector
 export setup_DDalphaAMG, solve_DDalphaAMG, vcycle
-export restrict_f2c, prolongate_c2f, coarse_apply
+export restrict_f2c, prolongate_c2f
 export restrict_f2c!, prolongate_c2f!, coarse_apply!
 export mr_smooth!, sap_smooth!
 export block_orthonormalize!
@@ -65,13 +65,7 @@ function coarse_norm(a::CoarseVector)
 end
 
 function coarse_axpby!(α, x::CoarseVector, β, y::CoarseVector)
-    if y.data isa CuArray
-        y.data .= α .* x.data .+ β .* y.data
-        return y
-    end
-    @inbounds @simd for i in eachindex(y.data)
-        y.data[i] = α * x.data[i] + β * y.data[i]
-    end
+    y.data .= α .* x.data .+ β .* y.data
     return y
 end
 
@@ -115,6 +109,14 @@ function _amg_similar(x::WF3x1GPU)
 end
 _amg_similar(x) = similar(x)
 
+# f / c on the device: the same axpby as Base.:/(::WF3x1, ::Number), whose result
+# field comes from the slow LatticeDiracOperators similar.
+function _amg_scaled(f::WF3x1, c::Number)
+    g = _amg_similar(f)
+    axpby!(1 / c, f, 0, g)
+    return g
+end
+
 function _copy_wf(x::T) where {T<:WF3x1}
     y = _amg_similar(x)
     LatticeDiracOperators.substitute_fermion!(y, x)
@@ -152,7 +154,7 @@ mutable struct DDalphaAMG_Setup{T<:WF3x1}
     NC::Int; NG::Int
     NBX::Int; NBY::Int; NBZ::Int; NBT::Int
     Nblocks::Int
-    Dc_matrix::Union{Nothing, Matrix{ComplexF64}}
+    Dc_matrix::Nothing        # unused; kept so the positional constructors stay unchanged
     coarse_stencil::Union{Nothing, Any}
     _gmres_V::Vector{CoarseVector}
     _gmres_w::Union{Nothing, CoarseVector}
@@ -167,6 +169,18 @@ end
 # Preserve the pre-mode positional constructor used by internal helpers and tests.
 DDalphaAMG_Setup{T}(args::Vararg{Any,23}) where {T<:WF3x1} =
     DDalphaAMG_Setup{T}(args..., :inverse_sap)
+
+# A setup that holds only the test vectors and the block layout, before any
+# coarse operator exists: used for setup smoothing and as the final setup shell.
+function _amg_vector_setup(template::WF3x1, test_vectors, r::Int, Nv::Int,
+                           setup_mode::Symbol=:inverse_sap)
+    NBX, NBY, NBZ, NBT = template.NX ÷ r, template.NY ÷ r, template.NZ ÷ r, template.NT ÷ r
+    return DDalphaAMG_Setup{typeof(template)}(
+        test_vectors, r, Nv, template.NX, template.NY, template.NZ, template.NT,
+        template.NC, template.NG, NBX, NBY, NBZ, NBT, NBX * NBY * NBZ * NBT,
+        nothing, nothing, CoarseVector[], nothing, nothing,
+        zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing, setup_mode)
+end
 
 @inline function _amg_validate_setup_mode(mode::Symbol)
     mode in (:inverse_sap, :direct_near_null) && return mode
@@ -292,10 +306,6 @@ function _amg_coarse_stencil_couplings_per_block(setup::DDalphaAMG_Setup)
 end
 
 function _amg_coarse_operator_flops_per_apply(setup::DDalphaAMG_Setup)
-    n = setup.Nv * setup.Nblocks
-    if setup.Dc_matrix !== nothing
-        return _amg_complex_matvec_flops(n, n)
-    end
     couplings = _amg_coarse_stencil_couplings_per_block(setup)
     return setup.Nblocks * couplings * _amg_complex_matvec_flops(setup.Nv, setup.Nv)
 end
@@ -308,7 +318,6 @@ end
 @inline _amg_fine_dofs(x::WF3x1) = length(x.f)
 @inline _amg_fine_dofs(setup::DDalphaAMG_Setup) =
     setup.NX * setup.NY * setup.NZ * setup.NT * setup.NC * setup.NG
-@inline _amg_coarse_dofs(setup::DDalphaAMG_Setup) = setup.Nv * setup.Nblocks
 @inline _amg_restrict_flops(setup::DDalphaAMG_Setup) =
     setup.Nv * _amg_fine_dofs(setup) * 8
 @inline _amg_prolongate_flops(setup::DDalphaAMG_Setup) =
@@ -494,6 +503,34 @@ function apply_coarse_stencil!(out::CoarseVector, op::CoarseStencilOperator, x::
     return out
 end
 
+"""
+    _amg_coarse_stencil_part!(out, op, x, self_color, hop_color)
+
+Apply part of the coarse stencil: on blocks of color `self_color` the
+block-diagonal term `A_bb x_b`, on blocks of color `hop_color` the sum of the
+nearest-neighbor terms, and zero on all other blocks. A color of -1 selects no
+blocks. Each stencil entry is read only where it is needed, so the odd-even
+Schur complement reads the stencil once instead of twice.
+
+The terms are summed in the same order as in `apply_coarse_stencil!`. When `x`
+vanishes on the blocks whose terms are skipped, the selected entries therefore
+equal those of the full application exactly. On the CPU this simply applies the
+full stencil. Experiment scripts count each call as one coarse stencil
+application, like a call to `apply_coarse_stencil!`.
+"""
+function _amg_coarse_stencil_part!(out::CoarseVector, op::CoarseStencilOperator, x::CoarseVector, self_color::Integer, hop_color::Integer)
+    if out.data isa CuArray
+        fill!(out.data, zero(ComplexF64))
+        threads = max(32, min(256, op.Nv))
+        @cuda threads=threads blocks=op.Nblocks _amg_coarse_stencil_part_kernel!(
+            out.data, op.self, op.plus, op.minus, op.nb_plus, op.nb_minus, x.data,
+            Int32(op.Nv), Int32(op.Nblocks), Int32(op.NBX), Int32(op.NBY), Int32(op.NBZ),
+            Int32(self_color), Int32(hop_color))
+        return out
+    end
+    return apply_coarse_stencil!(out, op, x)
+end
+
 function _amg_coarse_self_inverse_gpu(self::CuArray{ComplexF64,3})
     self_lu = copy(self)
     self_inv = similar(self)
@@ -606,33 +643,42 @@ function _amg_coarse_blockdiag_solve!(out::CoarseVector, op::CoarseStencilOperat
     return out
 end
 
+# Odd-even reduction of the coarse system (color 0 = even blocks, 1 = odd).
+# Neighboring blocks always have opposite colors, and every input below vanishes
+# on one color: x_even on odd blocks, and the block-diagonal solves on even
+# blocks. Each step therefore applies only the part of the stencil that can be
+# nonzero (see _amg_coarse_stencil_part!).
+
+# Right-hand side of the Schur system: b_e - A_eo A_oo^{-1} b_o.
 function _amg_coarse_odd_even_rhs!(out::CoarseVector, op::CoarseStencilOperator,
                                    self_inv, rhs::CoarseVector,
                                    tmp1::CoarseVector, tmp2::CoarseVector,
                                    tmp3::CoarseVector)
     _amg_coarse_color_mask!(tmp1, op, rhs, 1)
     _amg_coarse_blockdiag_solve!(tmp2, op, self_inv, tmp1, 1)
-    apply_coarse_stencil!(tmp3, op, tmp2)
+    _amg_coarse_stencil_part!(tmp3, op, tmp2, -1, 0)           # A_eo tmp2
     _amg_coarse_color_diff!(out, op, rhs, tmp3, 0)
     return out
 end
 
+# Schur complement on even blocks: (A_ee - A_eo A_oo^{-1} A_oe) x_e.
 function _amg_apply_coarse_odd_even_schur!(out::CoarseVector, op::CoarseStencilOperator,
                                            self_inv, x_even::CoarseVector,
                                            tmp1::CoarseVector, tmp2::CoarseVector,
                                            tmp3::CoarseVector)
-    apply_coarse_stencil!(tmp1, op, x_even)
+    _amg_coarse_stencil_part!(tmp1, op, x_even, 0, 1)          # A_ee x_e, A_oe x_e
     _amg_coarse_blockdiag_solve!(tmp2, op, self_inv, tmp1, 1)
-    apply_coarse_stencil!(tmp3, op, tmp2)
+    _amg_coarse_stencil_part!(tmp3, op, tmp2, -1, 0)           # A_eo tmp2
     _amg_coarse_color_diff!(out, op, tmp1, tmp3, 0)
     return out
 end
 
+# Full solution from the even part: x_o = A_oo^{-1} (b_o - A_oe x_e).
 function _amg_coarse_odd_even_reconstruct!(out::CoarseVector, op::CoarseStencilOperator,
                                            self_inv, x_even::CoarseVector,
                                            rhs::CoarseVector, tmp1::CoarseVector,
                                            tmp2::CoarseVector, tmp3::CoarseVector)
-    apply_coarse_stencil!(tmp1, op, x_even)
+    _amg_coarse_stencil_part!(tmp1, op, x_even, -1, 1)         # A_oe x_e
     _amg_coarse_color_diff!(tmp2, op, rhs, tmp1, 1)
     _amg_coarse_blockdiag_solve!(tmp3, op, self_inv, tmp2, 1)
     out.data .= x_even.data
@@ -717,10 +763,6 @@ function _ensure_gpu_cache!(setup)
     setup.test_vectors[1] isa WF3x1GPU || return nothing
     cache = hasproperty(setup, :_gpu_cache) ? setup._gpu_cache : nothing
     if cache isa Dict && get(cache, :r, nothing) == setup.r
-        if !haskey(cache, :boundary8_affected_sites)
-            cache[:boundary8_affected_sites] = _amg_build_boundary8_affected_sites(
-                Array(cache[:bmap]), setup.test_vectors[1].blockinfo, setup)
-        end
         return cache
     end
 
@@ -774,7 +816,6 @@ function _ensure_gpu_cache!(setup)
         :block_sites => CuArray(sites),
         :block_counts => CuArray(counts),
         :max_count => Int(max_count),
-        :boundary8_affected_sites => _amg_build_boundary8_affected_sites(bmap, bi, setup),
     )
     if hasproperty(setup, :_gpu_cache)
         setup._gpu_cache = cache
@@ -782,50 +823,9 @@ function _ensure_gpu_cache!(setup)
     return cache
 end
 
-function _ddamg_fill_random_kernel!(x)
-    idx = threadIdx().x + (blockIdx().x - 1) * blockDim().x
-    if idx <= length(x)
-        x[idx] = ComplexF64(0.0)
-    end
-    return nothing
-end
-
 function random_fermion!(x::WF3x1GPU)
     x.f .= CUDA.randn(Float64, size(x.f)) .+ im .* CUDA.randn(Float64, size(x.f))
     return x
-end
-
-function _amg_restrict_kernel!(out, tv, x, block_sites, block_counts, nc_ng::Int32, Nv::Int32)
-    bid = Int32(blockIdx().x)
-    v = Int32(blockIdx().y)
-    tid = Int32(threadIdx().x)
-    bsz = Int32(blockDim().x)
-    sh = CUDA.@cuDynamicSharedMem(ComplexF64, Int(bsz))
-    total = block_counts[bid] * nc_ng
-    acc = ComplexF64(0.0)
-    p = tid
-    while p <= total
-        site_pos = (p - Int32(1)) ÷ nc_ng + Int32(1)
-        comp = (p - Int32(1)) % nc_ng + Int32(1)
-        site = block_sites[site_pos, bid]
-        fidx = (site - Int32(1)) * nc_ng + comp
-        @inbounds acc += conj(tv[fidx]) * x[fidx]
-        p += bsz
-    end
-    sh[tid] = acc
-    sync_threads()
-    half = bsz >> Int32(1)
-    while half > Int32(0)
-        if tid <= half
-            sh[tid] += sh[tid + half]
-        end
-        sync_threads()
-        half = half >> Int32(1)
-    end
-    if tid == Int32(1)
-        out[(bid - Int32(1)) * Nv + v] = sh[Int32(1)]
-    end
-    return nothing
 end
 
 function _amg_restrict_one_kernel!(out, tv, x, block_sites, block_counts,
@@ -1124,6 +1124,37 @@ function _amg_coarse_stencil_kernel!(out, self, plus, minus, nb_plus, nb_minus, 
             end
         end
         out[dst] = acc
+    end
+    return nothing
+end
+
+# Same loops as _amg_coarse_stencil_kernel!, restricted by block color.
+function _amg_coarse_stencil_part_kernel!(out, self, plus, minus, nb_plus, nb_minus, x,
+                                          Nv::Int32, Nblocks::Int32,
+                                          NBX::Int32, NBY::Int32, NBZ::Int32,
+                                          self_color::Int32, hop_color::Int32)
+    bid = Int32(blockIdx().x)
+    i = Int32(threadIdx().x)
+    if bid <= Nblocks && i <= Nv
+        color = Int32(_amg_block_color_from_bid(bid, NBX, NBY, NBZ))
+        acc = ComplexF64(0.0)
+        if color == self_color
+            for j in Int32(1):Nv
+                acc += self[i, j, bid] * x[(bid - Int32(1)) * Nv + j]
+            end
+        elseif color == hop_color
+            for mu in Int32(1):Int32(4)
+                sm = nb_minus[bid, mu]
+                sp = nb_plus[bid, mu]
+                for j in Int32(1):Nv
+                    acc += plus[i, j, sm, mu] * x[(sm - Int32(1)) * Nv + j]
+                    if sp != sm
+                        acc += minus[i, j, sp, mu] * x[(sp - Int32(1)) * Nv + j]
+                    end
+                end
+            end
+        end
+        out[(bid - Int32(1)) * Nv + i] = acc
     end
     return nothing
 end
@@ -1449,8 +1480,6 @@ end
     return (bx + by + bz + bt) & 1
 end
 
-@inline _amg_sap_schedule_code(::Val{:twocolor}) = Int32(0)
-@inline _amg_sap_schedule_code(::Val{:boundary8}) = Int32(1)
 @inline function _amg_sap_schedule_code(schedule::Symbol)
     schedule == :twocolor && return Int32(0)
     schedule == :boundary8 && return Int32(1)
@@ -2080,6 +2109,17 @@ function _amg_boundary8_residual_update_kernel!(res, delta, affected_sites,
     return nothing
 end
 
+# Sites whose residual changes in each step of the :boundary8 SAP schedule. Only
+# that schedule needs them, and building them takes about 0.1 s on CPU for a
+# 16^3x32 lattice, so they are added to the GPU cache on first use.
+function _amg_boundary8_affected_sites!(setup)
+    cache = _ensure_gpu_cache!(setup)
+    get!(cache, :boundary8_affected_sites) do
+        _amg_build_boundary8_affected_sites(
+            Array(cache[:bmap]), setup.test_vectors[1].blockinfo, setup)
+    end
+end
+
 function _amg_boundary8_residual_update!(res::WF3x1, delta::WF3x1, D,
                                          setup::DDalphaAMG_Setup, step::Integer)
     if !(res isa WF3x1GPU && delta isa WF3x1GPU && 0 <= step <= 7 &&
@@ -2087,7 +2127,7 @@ function _amg_boundary8_residual_update!(res::WF3x1, delta::WF3x1, D,
         return false
     end
 
-    affected_sites = _ensure_gpu_cache!(setup)[:boundary8_affected_sites][step + 1]
+    affected_sites = _amg_boundary8_affected_sites!(setup)[step + 1]
     naffected = length(affected_sites)
     naffected == 0 && return true
     threads = 256
@@ -2390,14 +2430,6 @@ end
 # ==========================================
 
 """
-    gamma5_sign(ig)
-
-Return the gamma5 sign for spin component `ig` using the convention
-`diag(-1, -1, +1, +1)`.
-"""
-@inline gamma5_sign(ig::Int) = ig <= 2 ? -1 : 1
-
-"""
     gamma5!(x::WF3x1)
 
 Apply gamma5 in place using the convention `diag(-1, -1, +1, +1)` for spin
@@ -2589,36 +2621,7 @@ Restrict a fine-grid vector to the coarse grid:
 `v_coarse[B, i] = <phi_i | x>_B`.
 """
 function restrict_f2c(setup::DDalphaAMG_Setup, x::WF3x1)
-    if x isa WF3x1GPU
-        cv = _coarse_vector(setup)
-        return restrict_f2c!(cv, setup, x)
-    end
-    r = setup.r; Nv = setup.Nv
-    NBX, NBY, NBZ, NBT = setup.NBX, setup.NBY, setup.NBZ, setup.NBT
-    NC, NG = setup.NC, setup.NG
-
-    cv = _coarse_vector(setup)
-
-    @inbounds for bt = 1:NBT, bz = 1:NBZ, by = 1:NBY, bx = 1:NBX
-        bidx = block_linear_index(bx, by, bz, bt, NBX, NBY, NBZ)
-        for v = 1:Nv
-            val = zero(ComplexF64)
-            tv = setup.test_vectors[v]
-            for lt = 1:r, lz = 1:r, ly = 1:r, lx = 1:r
-                it = (bt-1)*r + lt; iz = (bz-1)*r + lz
-                iy = (by-1)*r + ly; ix = (bx-1)*r + lx
-                for ig = 1:NG
-                    for ic = 1:NC
-                        val += conj(tv[ic, ix, iy, iz, it, ig]) *
-                               x[ic, ix, iy, iz, it, ig]
-                    end
-                end
-            end
-            cv.data[(bidx-1)*Nv + v] = val
-        end
-    end
-
-    return cv
+    return restrict_f2c!(_coarse_vector(setup), setup, x)
 end
 
 """
@@ -2677,35 +2680,7 @@ Prolongate a coarse-grid vector to the fine grid:
 `x(site) = sum_i c[B(site), i] * phi_i(site)`.
 """
 function prolongate_c2f(setup::DDalphaAMG_Setup, cv::CoarseVector)
-    if setup.test_vectors[1] isa WF3x1GPU
-        f = _amg_similar(setup.test_vectors[1])
-        return prolongate_c2f!(f, setup, cv)
-    end
-    r = setup.r; Nv = setup.Nv
-    NBX, NBY, NBZ, NBT = setup.NBX, setup.NBY, setup.NBZ, setup.NBT
-    NC, NG = setup.NC, setup.NG
-
-    f = _amg_similar(setup.test_vectors[1])
-
-    @inbounds for bt = 1:NBT, bz = 1:NBZ, by = 1:NBY, bx = 1:NBX
-        bidx = block_linear_index(bx, by, bz, bt, NBX, NBY, NBZ)
-        base = (bidx-1)*Nv
-        for lt = 1:r, lz = 1:r, ly = 1:r, lx = 1:r
-            it = (bt-1)*r + lt; iz = (bz-1)*r + lz
-            iy = (by-1)*r + ly; ix = (bx-1)*r + lx
-            for ig = 1:NG
-                for ic = 1:NC
-                    val = zero(ComplexF64)
-                    for v = 1:Nv
-                        val += cv.data[base + v] * setup.test_vectors[v][ic, ix, iy, iz, it, ig]
-                    end
-                    f[ic, ix, iy, iz, it, ig] = val
-                end
-            end
-        end
-    end
-
-    return f
+    return prolongate_c2f!(_amg_similar(setup.test_vectors[1]), setup, cv)
 end
 
 """
@@ -2757,20 +2732,6 @@ end
 # ==========================================
 
 """
-    coarse_apply(setup, D, cv) -> CoarseVector
-
-Apply the matrix-free coarse operator `Dc = R * D * P`.
-The restriction is `R = P'`. For paper chiral coarsening, the prolongator
-already contains separately coarsened chiral sectors.
-"""
-function coarse_apply(setup::DDalphaAMG_Setup, D, cv::CoarseVector)
-    fine_v = prolongate_c2f(setup, cv)
-    Dfine_v = _amg_similar(fine_v)
-    _amg_mul_dirac!(Dfine_v, D, fine_v)
-    return restrict_f2c(setup, Dfine_v)
-end
-
-"""
     coarse_apply!(result, setup, D, cv, fine_buf1, fine_buf2) -> CoarseVector
 
 In-place coarse-operator application. `fine_buf1` stores the prolongated vector
@@ -2792,10 +2753,13 @@ end
 """
     precompute_coarse_operator!(setup, D; verbose=false, mode=:stencil)
 
-Build the coarse operator in one of two forms:
+Build the block-stencil coarse operator, with Nv x Nv couplings per block and
+neighbor:
 
-- `mode=:stencil` (default): block-stencil operator with Nv x Nv couplings per block/neighbor.
-- `mode=:dense`: full dense matrix Dc (legacy path).
+- `mode=:stencil` (default): probe the matrix-free coarse operator block by block.
+- `mode=:direct_stencil`: compute `P' D P` in one GPU kernel. It falls back to
+  `:stencil` on the CPU, for operators other than the fused Wilson operator, and
+  when a direction has 2 or fewer coarse blocks.
 """
 function precompute_coarse_operator!(setup::DDalphaAMG_Setup, D;
                                      verbose::Bool=false,
@@ -2804,7 +2768,6 @@ function precompute_coarse_operator!(setup::DDalphaAMG_Setup, D;
     Nblocks = setup.Nblocks
     n = Nv * Nblocks
 
-    setup.Dc_matrix = nothing
     setup.coarse_stencil = nothing
 
     if mode == :direct_stencil
@@ -2932,37 +2895,8 @@ function precompute_coarse_operator!(setup::DDalphaAMG_Setup, D;
             println("  coarse operator stencil precompute done")
         end
         return setup
-    elseif mode != :dense
-        throw(ArgumentError("unknown coarse operator mode: $mode (use :stencil or :dense)"))
     end
-    if setup.test_vectors[1] isa WF3x1GPU
-        throw(ArgumentError("mode=:dense is CPU-only; use mode=:stencil for GPU DDalphaAMG"))
-    end
-
-    if verbose
-        println("  dense coarse operator precompute done")
-    end
-
-    Dc = zeros(ComplexF64, n, n)
-    e_c = _coarse_vector(Nv, Nblocks, setup.test_vectors[1])
-    fine_buf1 = _amg_similar(setup.test_vectors[1])
-    fine_buf2 = _amg_similar(setup.test_vectors[1])
-    result_c = _coarse_vector(Nv, Nblocks, setup.test_vectors[1])
-
-    for j in 1:n
-        fill!(e_c.data, zero(ComplexF64))
-        e_c.data[j] = one(ComplexF64)
-        coarse_apply!(result_c, setup, D, e_c, fine_buf1, fine_buf2)
-        @inbounds for i in 1:n
-            Dc[i, j] = result_c.data[i]
-        end
-    end
-
-    setup.Dc_matrix = Dc
-    if verbose
-        println("  dense coarse operator precompute done")
-    end
-    return setup
+    throw(ArgumentError("unknown coarse operator mode: $mode (use :stencil or :direct_stencil)"))
 end
 
 
@@ -3185,7 +3119,6 @@ function sap_smooth!(x::WF3x1, D, b::WF3x1, setup::DDalphaAMG_Setup;
                      nblock_gmres::Int=nblock_mr,
                      odd_even::Bool=true,
                      sap_schedule::Symbol=:boundary8,
-                     sparse_residual_update::Bool=true,
                      fine_apply_counter::Union{Nothing,Ref{Int}}=nothing,
                      flop_counter::Union{Nothing,Ref{Int}}=nothing)
     block_solver in (:mr, :gmres) ||
@@ -3200,7 +3133,6 @@ function sap_smooth!(x::WF3x1, D, b::WF3x1, setup::DDalphaAMG_Setup;
                                                         niter=niter,
                                                         nblock_mr=nblock_mr,
                                                         sap_schedule=sap_schedule,
-                                                        sparse_residual_update=sparse_residual_update,
                                                         fine_apply_counter=fine_apply_counter,
                                                         flop_counter=flop_counter)
         end
@@ -3209,7 +3141,6 @@ function sap_smooth!(x::WF3x1, D, b::WF3x1, setup::DDalphaAMG_Setup;
                                                niter=niter,
                                                nblock_mr=nblock_mr,
                                                sap_schedule=sap_schedule,
-                                               sparse_residual_update=sparse_residual_update,
                                                fine_apply_counter=fine_apply_counter,
                                                flop_counter=flop_counter)
         else
@@ -3404,7 +3335,8 @@ function _amg_direct_near_null_update!(vector::WF3x1, D,
         setup, D, r_coarse;
         maxiter=coarse_maxiter,
         restart=coarse_restart,
-        tol=coarse_tol)
+        tol=coarse_tol,
+        arnoldi_mode=arnoldi_mode)
     prolongate_c2f!(correction, setup, e_coarse)
     if update_smoother == :sap
         sap_smooth!(correction, D, r_fine, setup;
@@ -3464,14 +3396,13 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
                       profile::Union{Nothing,AMGProfile}=nothing)
     arnoldi_mode in (:auto, :scalar, :batched) ||
         throw(ArgumentError("arnoldi_mode must be :auto, :scalar, or :batched"))
-    has_Dc = setup.Dc_matrix !== nothing
     has_stencil = setup.coarse_stencil !== nothing
     op = has_stencil ? setup.coarse_stencil::CoarseStencilOperator : nothing
     use_odd_even = coarse_odd_even && has_stencil && _amg_can_coarse_odd_even(op)
 
     # Allocate a fine-grid buffer only when no precomputed operator is available.
     local fine_buf1, fine_buf2
-    if !has_Dc && !has_stencil
+    if !has_stencil
         fine_buf1 = _amg_similar(setup.test_vectors[1])
         fine_buf2 = _amg_similar(setup.test_vectors[1])
     end
@@ -3536,8 +3467,6 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
                 _amg_apply_coarse_odd_even_schur!(w, op, oe_self_inv, v, oe_tmp1, oe_tmp2, oe_tmp3)
             elseif has_stencil
                 apply_coarse_stencil!(w, op, v)
-            elseif has_Dc
-                mul!(w.data, setup.Dc_matrix, v.data)
             else
                 coarse_apply!(w, setup, D, v, fine_buf1, fine_buf2)
             end
@@ -3573,7 +3502,7 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
             coarse_norm(r_c)
         end
         _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
-        if β / b_norm < tol
+        if iszero(β) || β / b_norm < tol
             return finalize_solution!(x_c)
         end
 
@@ -3625,41 +3554,45 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
             end
             _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
 
-            j_final = j
-            if abs(H[j+1,j]) <= tol / 10
-                converged = true
-                break
-            end
-            _amg_profile_time!(profile, :coarse_mgs_normalize) do
-                V[j+1].data .= w_c.data ./ H[j+1,j]
-            end
-            if use_batched_arnoldi
-                view(arnoldi_basis, :, j + 1) .= V[j+1].data
-            end
-            _amg_count_flops!(flop_counter, 2 * ncoarse)
-
-            _amg_profile_time!(profile, :coarse_givens_update) do
+            # A small Arnoldi remainder limits basis expansion. Finish the
+            # current least-squares column before testing the residual.
+            remainder = H[j+1,j]
+            breakdown = abs(remainder) <= eps(Float64) * norm(view(H, 1:j, j))
+            rotated = _amg_profile_time!(profile, :coarse_givens_update) do
                 for i = 1:(j - 1)
                     tmp = -givens_s[i] * H[i,j] + givens_c[i] * H[i+1,j]
                     H[i,j] = conj(givens_c[i]) * H[i,j] + conj(givens_s[i]) * H[i+1,j]
                     H[i+1,j] = tmp
                 end
 
-                denom = sqrt(abs2(H[j,j]) + abs2(H[j+1,j]))
-                givens_s[j] = H[j+1,j] / denom
+                denom = hypot(abs(H[j,j]), abs(remainder))
+                iszero(denom) && return false
+                givens_s[j] = remainder / denom
                 givens_c[j] = H[j,j] / denom
                 gamma[j+1] = -givens_s[j] * gamma[j]
                 gamma[j] = conj(givens_c[j]) * gamma[j]
                 H[j,j] = denom
                 H[j+1,j] = zero(ComplexF64)
+                return true
             end
+            # A zero pivot adds no independent column. Keep the previous
+            # minimizer and check its residual at the restart boundary.
+            rotated || break
+            j_final = j
             _amg_count_flops!(flop_counter, 6 * j + 6)
 
+            breakdown && break
             if abs(gamma[j+1]) / b_norm < tol
                 converged = true
-                j_final = j
                 break
             end
+            _amg_profile_time!(profile, :coarse_mgs_normalize) do
+                V[j+1].data .= w_c.data ./ remainder
+            end
+            if use_batched_arnoldi
+                view(arnoldi_basis, :, j + 1) .= V[j+1].data
+            end
+            _amg_count_flops!(flop_counter, 2 * ncoarse)
         end
 
         # Back-substitution on the incrementally updated triangular GMRES system.
@@ -3695,8 +3628,7 @@ function coarse_gmres(setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
             coarse_norm(r_c)
         end / b_norm
         _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
-        # println("res:$(res),iter:$(iter)")
-        if res < tol
+        if iszero(res) || res < tol
             return finalize_solution!(x_c)
         end
     end
@@ -3707,9 +3639,12 @@ end
 function _amg_coarse_gmres_restart_boundary(
         setup::DDalphaAMG_Setup, D, b_c::CoarseVector;
         maxiter::Int=50, restart::Int=20, tol::Float64=1e-2,
+        arnoldi_mode::Symbol=:auto,
         coarse_apply_counter::Union{Nothing,Ref{Int}}=nothing,
         flop_counter::Union{Nothing,Ref{Int}}=nothing,
         profile::Union{Nothing,AMGProfile}=nothing)
+    arnoldi_mode in (:auto, :scalar, :batched) ||
+        throw(ArgumentError("arnoldi_mode must be :auto, :scalar, or :batched"))
     x_c = similar(b_c)
     zero!(x_c)
     b_norm = _amg_profile_time!(profile, :coarse_rhs_norm) do
@@ -3719,10 +3654,9 @@ function _amg_coarse_gmres_restart_boundary(
     _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
     b_norm < 1e-30 && return x_c
 
-    has_Dc = setup.Dc_matrix !== nothing
     has_stencil = setup.coarse_stencil !== nothing
     local fine_buf1, fine_buf2
-    if !has_Dc && !has_stencil
+    if !has_stencil
         fine_buf1 = _amg_similar(setup.test_vectors[1])
         fine_buf2 = _amg_similar(setup.test_vectors[1])
     end
@@ -3733,13 +3667,23 @@ function _amg_coarse_gmres_restart_boundary(
     r_c = setup._gmres_r::CoarseVector
     H = setup._gmres_H
     e1 = setup._gmres_e1
+    # One classical Gram-Schmidt pass with reorthogonalization per Arnoldi step
+    # (four GEMVs) instead of j separate dot/axpby launches, each of which waits
+    # for its scalar on the host.
+    use_batched_arnoldi = b_c.data isa CuArray && arnoldi_mode != :scalar
+    if arnoldi_mode == :batched && !(b_c.data isa CuArray)
+        throw(ArgumentError("arnoldi_mode=:batched requires GPU coarse vectors"))
+    end
+    local arnoldi_basis, arnoldi_coeff_dev, arnoldi_coeff_host
+    if use_batched_arnoldi
+        arnoldi_basis, arnoldi_coeff_dev, arnoldi_coeff_host =
+            _ensure_gpu_coarse_arnoldi_cache!(setup, ncoarse, m)
+    end
 
     @inline function apply_Dc!(w, v)
         _amg_profile_time!(profile, :coarse_apply) do
             if has_stencil
                 apply_coarse_stencil!(w, setup.coarse_stencil, v)
-            elseif has_Dc
-                mul!(w.data, setup.Dc_matrix, v.data)
             else
                 coarse_apply!(w, setup, D, v, fine_buf1, fine_buf2)
             end
@@ -3764,24 +3708,39 @@ function _amg_coarse_gmres_restart_boundary(
 
         fill!(H, zero(ComplexF64))
         V[1].data .= r_c.data ./ β
+        use_batched_arnoldi && (view(arnoldi_basis, :, 1) .= V[1].data)
         _amg_count_flops!(flop_counter, 2 * ncoarse)
 
         j_final = m
         for j in 1:m
             apply_Dc!(w_c, V[j])
-            for i in 1:j
-                H[i,j] = _amg_profile_time!(profile, :coarse_mgs_dot) do
-                    coarse_dot(V[i], w_c)
+            if use_batched_arnoldi
+                H[j+1,j] = _amg_profile_time!(profile, :coarse_batched_mgs) do
+                    _amg_gpu_batched_orthogonalize!(
+                        w_c.data, arnoldi_basis, j,
+                        arnoldi_coeff_dev, arnoldi_coeff_host)
                 end
-                _amg_profile_time!(profile, :coarse_mgs_axpby) do
-                    coarse_axpby!(-H[i,j], V[i], 1.0, w_c)
+                @inbounds for i in 1:j
+                    H[i,j] = arnoldi_coeff_host[i]
                 end
                 _amg_count_flops!(flop_counter,
-                    _amg_complex_dot_flops(ncoarse) +
-                    _amg_complex_axpby_flops(ncoarse))
-            end
-            H[j+1,j] = _amg_profile_time!(profile, :coarse_mgs_norm) do
-                coarse_norm(w_c)
+                    2j * (_amg_complex_dot_flops(ncoarse) +
+                          _amg_complex_axpby_flops(ncoarse)))
+            else
+                for i in 1:j
+                    H[i,j] = _amg_profile_time!(profile, :coarse_mgs_dot) do
+                        coarse_dot(V[i], w_c)
+                    end
+                    _amg_profile_time!(profile, :coarse_mgs_axpby) do
+                        coarse_axpby!(-H[i,j], V[i], 1.0, w_c)
+                    end
+                    _amg_count_flops!(flop_counter,
+                        _amg_complex_dot_flops(ncoarse) +
+                        _amg_complex_axpby_flops(ncoarse))
+                end
+                H[j+1,j] = _amg_profile_time!(profile, :coarse_mgs_norm) do
+                    coarse_norm(w_c)
+                end
             end
             _amg_count_flops!(flop_counter, _amg_complex_norm_flops(ncoarse))
             if abs(H[j+1,j]) < 1e-14
@@ -3791,6 +3750,7 @@ function _amg_coarse_gmres_restart_boundary(
             _amg_profile_time!(profile, :coarse_mgs_normalize) do
                 V[j+1].data .= w_c.data ./ H[j+1,j]
             end
+            use_batched_arnoldi && (view(arnoldi_basis, :, j + 1) .= V[j+1].data)
             _amg_count_flops!(flop_counter, 2 * ncoarse)
         end
 
@@ -3849,7 +3809,6 @@ function vcycle(D, b::WF3x1, setup::DDalphaAMG_Setup;
                 coarse_gmres_mode::Symbol=:incremental,
                 sap_odd_even::Bool=true,
                 sap_schedule::Symbol=:boundary8,
-                sparse_residual_update::Bool=true,
                 coarse_arnoldi_mode::Symbol=:auto,
                 coarse_apply_counter::Union{Nothing,Ref{Int}}=nothing,
                 fine_apply_counter::Union{Nothing,Ref{Int}}=nothing,
@@ -3874,7 +3833,6 @@ function vcycle(D, b::WF3x1, setup::DDalphaAMG_Setup;
                             block_solver=:mr, nblock_mr=sap_block_mr_steps,
                             odd_even=sap_odd_even,
                             sap_schedule=sap_schedule,
-                            sparse_residual_update=sparse_residual_update,
                             fine_apply_counter=fine_apply_counter,
                             flop_counter=flop_counter)
             else
@@ -3902,6 +3860,7 @@ function vcycle(D, b::WF3x1, setup::DDalphaAMG_Setup;
             _amg_coarse_gmres_restart_boundary(
                 setup, D, r_coarse;
                 maxiter=coarse_maxiter, restart=coarse_restart, tol=coarse_tol,
+                arnoldi_mode=coarse_arnoldi_mode,
                 coarse_apply_counter=coarse_apply_counter,
                 flop_counter=flop_counter,
                 profile=profile)
@@ -3932,7 +3891,6 @@ function vcycle(D, b::WF3x1, setup::DDalphaAMG_Setup;
                             block_solver=:mr, nblock_mr=sap_block_mr_steps,
                             odd_even=sap_odd_even,
                             sap_schedule=sap_schedule,
-                            sparse_residual_update=sparse_residual_update,
                             fine_apply_counter=fine_apply_counter,
                             flop_counter=flop_counter)
             else
@@ -3949,7 +3907,6 @@ end
 function _sap_smooth_gpu_mr_batched!(x::WF3x1GPU, D, b::WF3x1GPU, setup::DDalphaAMG_Setup;
                                      niter::Int=1, nblock_mr::Int=4,
                                      sap_schedule::Symbol=:boundary8,
-                                     sparse_residual_update::Bool=true,
                                      fine_apply_counter::Union{Nothing,Ref{Int}}=nothing,
                                      flop_counter::Union{Nothing,Ref{Int}}=nothing)
     cache = _ensure_gpu_cache!(setup)
@@ -4004,7 +3961,7 @@ function _sap_smooth_gpu_mr_batched!(x::WF3x1GPU, D, b::WF3x1GPU, setup::DDalpha
                 nc_ng, total, step, NBX, NBY, NBZ, NBT, schedule_code)
             _amg_count_flops!(flop_counter, _amg_complex_axpby_flops(_amg_fine_dofs(x)))
 
-            handled = sparse_residual_update && sap_schedule == :boundary8 &&
+            handled = sap_schedule == :boundary8 &&
                       _amg_boundary8_residual_update!(res, delta, D, setup, step_i)
             if !handled
                 _amg_mul_dirac!(Ddelta, D, delta; fine_apply_counter=fine_apply_counter)
@@ -4021,7 +3978,6 @@ function _sap_smooth_gpu_odd_even_mr_batched!(x::WF3x1GPU, D, b::WF3x1GPU,
                                               setup::DDalphaAMG_Setup;
                                               niter::Int=1, nblock_mr::Int=4,
                                               sap_schedule::Symbol=:boundary8,
-                                              sparse_residual_update::Bool=true,
                                               fine_apply_counter::Union{Nothing,Ref{Int}}=nothing,
                                               flop_counter::Union{Nothing,Ref{Int}}=nothing)
     cache = _ensure_gpu_cache!(setup)
@@ -4111,7 +4067,7 @@ function _sap_smooth_gpu_odd_even_mr_batched!(x::WF3x1GPU, D, b::WF3x1GPU,
                 nc_ng, total, step, NBX, NBY, NBZ, NBT, schedule_code)
             _amg_count_flops!(flop_counter, _amg_complex_axpby_flops(_amg_fine_dofs(x)))
 
-            handled = sparse_residual_update && sap_schedule == :boundary8 &&
+            handled = sap_schedule == :boundary8 &&
                       _amg_boundary8_residual_update!(res, delta, D, setup, step_i)
             if !handled
                 _amg_mul_dirac!(Ddelta, D, delta; fine_apply_counter=fine_apply_counter)
@@ -4214,7 +4170,7 @@ function fgmres(D, b::WF3x1, setup::DDalphaAMG_Setup;
         g  = zeros(ComplexF64, m + 1)
         g[1] = β
 
-        V[1] = r / β
+        V[1] = _amg_scaled(r, β)
         _outer_vector_flop_counter[] += 2 * nfine
 
         j_final = m
@@ -4272,7 +4228,7 @@ function fgmres(D, b::WF3x1, setup::DDalphaAMG_Setup;
                 converged = true
                 break
             end
-            V[j+1] = w / H[j+1,j]
+            V[j+1] = _amg_scaled(w, H[j+1,j])
             _outer_vector_flop_counter[] += 2 * nfine
 
             for i = 1:(j-1)
@@ -4559,6 +4515,17 @@ Arguments:
 - `sap_schedule`: SAP block-list ordering. `:boundary8` uses the boundary-aware
   eight-stage DD-alphaAMG method-2 ordering; `:twocolor` keeps the older two-color
   red-black ordering.
+- `setup_initial`: initial phase applied to the random (or external) test
+  vectors before the adaptive updates. `:homogeneous` runs SAP/MR sweeps on
+  `D x = 0`; `:inverse` applies the SAP/MR stages `1:setup_sap_iters` as an
+  approximate inverse (Algorithm 4.1 of Frommer et al. 2014). By default it
+  follows `setup_mode` (`:direct_near_null` -> `:homogeneous`,
+  `:inverse_sap` -> `:inverse`).
+- `setup_update_guess`: initial guess of each adaptive V-cycle update in
+  `:inverse_sap` mode. `:zero` updates `v <- C v` (the inexact-deflation setup,
+  Algorithm 4.1 of Frommer et al. 2014); `:current` updates
+  `v <- v + C (v - D v)` (the DD-alphaAMG setup, their Algorithm 5.1). The
+  `:direct_near_null` update always starts from `v`.
 - `use_chirality`: follow the paper's chiral coarsening: split each prototype
   into upper/lower chiral components, yielding `2*Nv` coarse vectors. In this
   basis `P' * gamma5 = sigma3 * P'`, so the gamma5 factors cancel in the
@@ -4596,12 +4563,23 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                           setup_coarse_maxiter::Union{Nothing,Int}=nothing,
                           setup_coarse_restart::Union{Nothing,Int}=nothing,
                           sap_schedule::Union{Nothing,Symbol}=nothing,
+                          setup_initial::Union{Nothing,Symbol}=nothing,
+                          setup_update_guess::Symbol=:zero,
                           use_chirality::Bool=false,
                           precompute_coarse::Bool=true,
                           block_normalize::Bool=true,
                           smooth_external_vectors::Bool=true)
     _amg_validate_setup_mode(setup_mode)
     direct_mode = setup_mode == :direct_near_null
+    setup_initial = something(setup_initial, direct_mode ? :homogeneous : :inverse)
+    setup_initial in (:homogeneous, :inverse) || throw(ArgumentError(
+        "setup_initial must be :homogeneous or :inverse, got $setup_initial"))
+    homogeneous_initial = setup_initial == :homogeneous
+    setup_update_guess in (:zero, :current) || throw(ArgumentError(
+        "setup_update_guess must be :zero or :current, got $setup_update_guess"))
+    direct_mode && setup_update_guess != :zero && throw(ArgumentError(
+        "setup_update_guess applies to setup_mode=:inverse_sap; the direct " *
+        "near-null update always starts from the current vector"))
     setup_defaults = _amg_setup_defaults(setup_mode)
     vcycle_post_sap_iters = something(
         vcycle_post_sap_iters, setup_defaults.vcycle_post_sap_iters)
@@ -4662,19 +4640,14 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 block_steps = setup_block_solver == :mr ? setup_block_mr_steps : setup_block_gmres_steps
                 block_name = setup_block_solver == :mr ? "block-MR" : "block-GMRES"
                 if verbose
-                    if direct_mode
+                    if homogeneous_initial
                         println("  homogeneous-smoothing external test vectors with SAP ($(setup_sap_iters) sweeps, $(block_steps) $(block_name) steps)...")
                     else
                         println("  inverse-smoothing external test vectors with SAP stages 1:$(setup_sap_iters) ($(block_steps) $(block_name) steps per local block solve)...")
                     end
                 end
-                sap_setup = DDalphaAMG_Setup{typeof(template)}(
-                    test_vectors, r, Nv_smooth, NX, NY, NZ, NT, NC, NG,
-                    NBX, NBY, NBZ, NBT, Nblocks, nothing,
-                    nothing,
-                    CoarseVector[], nothing, nothing, zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing
-                )
-                if direct_mode
+                sap_setup = _amg_vector_setup(template, test_vectors, r, Nv_smooth)
+                if homogeneous_initial
                     _amg_initial_direct_smooth!(test_vectors, D, sap_setup;
                                                 smoother=:sap,
                                                 niter=setup_sap_iters,
@@ -4693,19 +4666,14 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 end
             else
                 if verbose
-                    if direct_mode
+                    if homogeneous_initial
                         println("  homogeneous-smoothing external test vectors with MR ($nsmooth iterations)...")
                     else
                         println("  inverse-smoothing external test vectors with MR stages 1:$nsmooth...")
                     end
                 end
-                external_setup = DDalphaAMG_Setup{typeof(template)}(
-                    test_vectors, r, Nv_smooth, NX, NY, NZ, NT, NC, NG,
-                    NBX, NBY, NBZ, NBT, Nblocks, nothing,
-                    nothing,
-                    CoarseVector[], nothing, nothing, zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing
-                )
-                if direct_mode
+                external_setup = _amg_vector_setup(template, test_vectors, r, Nv_smooth)
+                if homogeneous_initial
                     _amg_initial_direct_smooth!(test_vectors, D, external_setup;
                                                 smoother=:mr,
                                                 niter=nsmooth)
@@ -4730,12 +4698,7 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
             _setup_fine_apply_counter = Ref(0)
             # Build near-null seeds and refine them with the selected adaptive
             # setup algorithm.
-            sap_setup = DDalphaAMG_Setup{typeof(template)}(
-                test_vectors, r, Nv_smooth, NX, NY, NZ, NT, NC, NG,
-                NBX, NBY, NBZ, NBT, Nblocks, nothing,
-                nothing,
-                CoarseVector[], nothing, nothing, zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing
-            )
+            sap_setup = _amg_vector_setup(template, test_vectors, r, Nv_smooth)
             setup_smoother in (:mr, :sap) ||
                 throw(ArgumentError("setup_smoother must be :mr or :sap, got $setup_smoother"))
             vcycle_update_smoother in (:mr, :sap) ||
@@ -4767,16 +4730,16 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 if setup_smoother == :sap
                     setup_block_steps = setup_block_solver == :mr ? setup_block_mr_steps : setup_block_gmres_steps
                     setup_block_name = setup_block_solver == :mr ? "block-MR" : "block-GMRES"
-                    if direct_mode
-                        println("  [direct near-null setup] Phase 1: homogeneous SAP ($(setup_sap_iters) sweeps, $(setup_block_steps) $(setup_block_name) steps)...")
+                    if homogeneous_initial
+                        println("  [$setup_label] Phase 1: homogeneous SAP ($(setup_sap_iters) sweeps, $(setup_block_steps) $(setup_block_name) steps)...")
                     else
-                        println("  [inverse-SAP setup] Phase 1: inverse SAP stages 1:$(setup_sap_iters) ($(setup_block_steps) $(setup_block_name) steps per local block solve)...")
+                        println("  [$setup_label] Phase 1: inverse SAP stages 1:$(setup_sap_iters) ($(setup_block_steps) $(setup_block_name) steps per local block solve)...")
                     end
                 else
-                    if direct_mode
-                        println("  [direct near-null setup] Phase 1: homogeneous MR ($nsmooth iterations)...")
+                    if homogeneous_initial
+                        println("  [$setup_label] Phase 1: homogeneous MR ($nsmooth iterations)...")
                     else
-                        println("  [inverse-SAP setup] Phase 1: inverse MR stages 1:$nsmooth...")
+                        println("  [$setup_label] Phase 1: inverse MR stages 1:$nsmooth...")
                     end
                 end
                 if vcycle_update_smoother == :sap
@@ -4789,7 +4752,7 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                 println("  [$setup_label] adaptive coarse solve: tol=$(setup_coarse_tol), restart=$(setup_coarse_restart), max cycles=$(setup_coarse_maxiter)")
             end
             initial_steps = setup_smoother == :sap ? setup_sap_iters : nsmooth
-            if direct_mode
+            if homogeneous_initial
                 _amg_initial_direct_smooth!(test_vectors, D, sap_setup;
                                             smoother=setup_smoother,
                                             niter=initial_steps,
@@ -4821,13 +4784,7 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                     block_orthonormalize!(cur_vectors, r; normalize=block_normalize)
                 end
                 cur_Nv = length(cur_vectors)
-                cur_setup = DDalphaAMG_Setup{typeof(template)}(
-                    cur_vectors, r, cur_Nv, NX, NY, NZ, NT, NC, NG,
-                    NBX, NBY, NBZ, NBT, Nblocks, nothing,
-                    nothing,
-                    CoarseVector[], nothing, nothing, zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing,
-                    setup_mode
-                )
+                cur_setup = _amg_vector_setup(template, cur_vectors, r, cur_Nv, setup_mode)
                 precompute_coarse_operator!(cur_setup, D; mode=:direct_stencil)
                 r_coarse = direct_mode ? _coarse_vector(cur_Nv, Nblocks, template) : nothing
 
@@ -4850,7 +4807,14 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                             arnoldi_mode=:scalar,
                             fine_apply_counter=_setup_fine_apply_counter)
                     else
-                        updated = vcycle(D, test_vectors[v], cur_setup;
+                        rhs = test_vectors[v]
+                        if setup_update_guess == :current
+                            rhs = _amg_similar(test_vectors[v])
+                            _amg_mul_dirac!(rhs, D, test_vectors[v];
+                                            fine_apply_counter=_setup_fine_apply_counter)
+                            axpby!(1, test_vectors[v], -1, rhs)  # rhs = v - D v
+                        end
+                        updated = vcycle(D, rhs, cur_setup;
                                          pre_smooth=0,
                                          post_smooth=(vcycle_update_smoother == :sap ?
                                                       vcycle_post_sap_iters : vcycle_post_smooth),
@@ -4863,6 +4827,8 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
                                          sap_odd_even=true,
                                          sap_schedule=sap_schedule,
                                          fine_apply_counter=_setup_fine_apply_counter)
+                        setup_update_guess == :current &&
+                            axpby!(1, test_vectors[v], 1, updated)  # v + C (v - D v)
                         LatticeDiracOperators.substitute_fermion!(test_vectors[v], updated)
                         normalize_fermion!(test_vectors[v])
                     end
@@ -4893,12 +4859,7 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
             end
             # SAP needs a temporary setup for block-local smoothing.
             block_orthonormalize!(test_vectors, r; normalize=block_normalize)
-            pre_setup = DDalphaAMG_Setup{typeof(template)}(
-                test_vectors, r, Nv_smooth, NX, NY, NZ, NT, NC, NG,
-                NBX, NBY, NBZ, NBT, Nblocks, nothing,
-                nothing,
-                CoarseVector[], nothing, nothing, zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing
-            )
+            pre_setup = _amg_vector_setup(template, test_vectors, r, Nv_smooth)
             for v in 1:Nv_smooth
                 sap_smooth!(test_vectors[v], D, zero_rhs, pre_setup;
                             niter=setup_sap_iters,
@@ -4935,13 +4896,7 @@ function setup_DDalphaAMG(D, template::WF3x1, r::Int, Nv::Int;
         block_orthonormalize!(test_vectors, r; normalize=block_normalize)
     end
 
-    setup = DDalphaAMG_Setup{typeof(template)}(
-        test_vectors, r, Nv_setup, NX, NY, NZ, NT, NC, NG,
-        NBX, NBY, NBZ, NBT, Nblocks, nothing,
-        nothing,
-        CoarseVector[], nothing, nothing, zeros(ComplexF64, 0, 0), ComplexF64[], 0, nothing,
-        setup_mode
-    )
+    setup = _amg_vector_setup(template, test_vectors, r, Nv_setup, setup_mode)
 
     # Precompute the coarse operator for AMG solves. Matrix-free training losses
     # can skip this expensive assembly.

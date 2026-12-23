@@ -17,6 +17,7 @@ function save_checkpoint(path::AbstractString, layers, opt::Adam)
         if layer isa PTLayer
             data["layer_$(i)_paths"] = [[Int[step.f for step in p.steps] for p in path.various]
                                        for path in layer.paths]
+            data["layer_$(i)_shared_input"] = layer.shared_input
         end
         if (layer isa PTLayer || layer isa DenseLinearLayer) && layer._W_gpu !== nothing
             # _W_cpu_buf is the (NG,NG,NW) staging buffer populated by sync_layers!
@@ -319,7 +320,7 @@ Falls back silently if a layer's key is absent (partial checkpoint).
 """
 function load_checkpoint!(path::AbstractString, layers, opt::Adam)
     data = JLD2.load(path)
-    # Check every stored path set before changing the model or the optimizer.
+    # Check paths and input semantics before changing model or optimizer state.
     for (i, layer) in enumerate(layers)
         key = "layer_$(i)_paths"
         if haskey(data, key)
@@ -327,6 +328,17 @@ function load_checkpoint!(path::AbstractString, layers, opt::Adam)
             actual = [[Int[step.f for step in p.steps] for p in path.various]
                       for path in layer.paths]
             data[key] == actual || throw(ArgumentError("Checkpoint PT paths mismatch at layer $i; build the matching path_variant"))
+        end
+        mode_key = "layer_$(i)_shared_input"
+        if haskey(data, mode_key)
+            layer isa PTLayer || throw(ArgumentError("Checkpoint expects PTLayer at layer $i"))
+        end
+        if layer isa PTLayer && (haskey(data, key) || haskey(data, mode_key) || haskey(data, "layer_$(i)_W"))
+            # Legacy W-only files can omit paths too. Their input mode was
+            # always independent, so missing metadata must mean false.
+            saved_shared = get(data, mode_key, false)
+            saved_shared == layer.shared_input || throw(ArgumentError(
+                "Checkpoint PT shared_input mismatch at layer $i: checkpoint=$saved_shared, model=$(layer.shared_input)"))
         end
     end
     opt.t = Int(get(data, "opt_t", 0))

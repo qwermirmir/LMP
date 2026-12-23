@@ -99,11 +99,21 @@ The path sets of the LMP models. Every set starts with the empty path.
 - `:long_only1248`: straight paths of length 1, 2, 4 and 8 in each direction
   (33 paths); `max_len` is ignored.
 - `:long_only2468`: straight paths of length 2, 4, 6 and 8 (33 paths).
+- `:long_only1234`: straight paths of length 1, 2, 3 and 4 (33 paths).
+- `:long_only1246`: straight paths of length 1, 2, 4 and 6 (33 paths).
 - `:corner33_ordered`: the eight single steps and the 24 two-step corners
   (+-mu, +-nu) for mu < nu (33 paths).
 - `:short_repeat4`: the eight single steps, repeated four times (33 paths).
 """
 function _default_lmp_paths(max_len::Int=4; path_variant::Symbol=:long)
+    if path_variant in (:long_only1234, :long_only1246)
+        lengths = path_variant == :long_only1234 ? (1, 2, 3, 4) : (1, 2, 4, 6)
+        P = Paths[Paths([[0]])]
+        for len in lengths, d in (1, 2, 3, 4, -1, -2, -3, -4)
+            push!(P, Paths([fill(d, len)]))
+        end
+        return P
+    end
     if path_variant == :long_only1248
         P = Paths[Paths([[0]])]
         for len in (1, 2, 4, 8), d in (1, 2, 3, 4, -1, -2, -3, -4)

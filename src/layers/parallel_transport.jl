@@ -1,8 +1,8 @@
-# PTLayer: the parallel-transport layer. Each input field is transported along
-# its own path and the transported fields are mixed by spin-matrix weights.
+# PTLayer: parallel transport and spin-matrix mixing. Paths normally have
+# separate inputs; shared_input=true transports one source along every path.
 
 """
-    PTLayer(paths, U, Out, activation=Identity())
+    PTLayer(paths, U, Out, activation=Identity(); shared_input=false)
 
 Parallel-transport layer with `length(paths)` inputs and `Out` outputs.
 
@@ -14,6 +14,14 @@ where `T_i` transports a field along `paths[i]` through the links `U` (see
 `Hopping_operator`) and each `W[k]` is a 4x4 spin matrix acting on the spinor
 index at every site. The layer is gauge covariant: transforming `U` and every
 `x[i]` by a gauge transformation `g` transforms every `y[j]` by `g`.
+
+With `shared_input=true`, the layer accepts exactly one field and uses `x[1]`
+on every path. This does not add trainable input fields or a Dense layer:
+
+    y[j] = sum_i W[(i-1)*Out + j] * T_i x[1]
+
+The input pullback is the sum of the pathwise deltas below. The default mode
+retains the original one-input-per-path behavior.
 
 Backward pass, for output deltas `d[1:Out]`:
 
@@ -33,6 +41,7 @@ mutable struct PTLayer{G<:AbstractGaugefields, T<:AbstractSpinMatrix} <: Layer
     Out::Int
     W::Vector{T}              # W[(i-1)*Out + j]: weight from path i to output j
     activation::ActivationFunction
+    shared_input::Bool       # one source transported along every path
     # Forward buffers
     _hopped::Vector{WF3x1}    # CPU: transported inputs T_i x[i], reused by gradient
     _result::Vector{WF3x1}    # output fields
@@ -58,38 +67,41 @@ mutable struct PTLayer{G<:AbstractGaugefields, T<:AbstractSpinMatrix} <: Layer
     _hop_max_steps::Int
     _inv_hop_dirs_gpu::Any    # CuArray{Int8,2} (max_steps, npaths), reversed paths
     _W_cpu_buf::Any           # Array{ComplexF64,3} (4, 4, NW), staging for sync_W_from_gpu!
+    _shared_delta::Vector{WF3x1} # pathwise derivatives, summed into the one source
 
     function PTLayer(paths::Vector{Paths}, U::Vector{G}, Out::Int,
-                     activation::ActivationFunction=Identity()) where {G<:AbstractGaugefields}
+                     activation::ActivationFunction=Identity();
+                     shared_input::Bool=false) where {G<:AbstractGaugefields}
 
         if eltype(U) <: Gaugefields.AbstractGaugefields_module.Gaugefields_4D_accelerator
             W = Vector{Spin_matrix_GPU}(undef, length(paths)*Out)
             for i in eachindex(W)
                 W[i] = Random_SpinM_GPU("complex")
             end
-            return new{G, Spin_matrix_GPU}(paths, U, Out, W, activation,
+            return new{G, Spin_matrix_GPU}(paths, U, Out, W, activation, shared_input,
                        WF3x1[], WF3x1[], false,
                        Paths[], WF3x1[], WF3x1[], false,
                        Spin_matrix_GPU[], Any[], Vector{WF3x1CPU}[],
                        nothing, nothing, nothing, nothing, nothing, nothing,
-                       nothing, nothing, 0, nothing, nothing)
+                       nothing, nothing, 0, nothing, nothing, WF3x1[])
         else
             W = Vector{Spin_matrix}(undef, length(paths)*Out)
             for i in eachindex(W)
                 W[i] = Random_SpinM("complex")
             end
-            return new{G, Spin_matrix}(paths, U, Out, W, activation,
+            return new{G, Spin_matrix}(paths, U, Out, W, activation, shared_input,
                        WF3x1[], WF3x1[], false,
                        Paths[], WF3x1[], WF3x1[], false,
                        Spin_matrix[], Any[], Vector{WF3x1CPU}[],
                        nothing, nothing, nothing, nothing, nothing, nothing,
-                       nothing, nothing, 0, nothing, nothing)
+                       nothing, nothing, 0, nothing, nothing, WF3x1[])
         end
     end
 end
 
 function Base.show(io::IO, layer::PTLayer)
-    print(io, "PTLayer(paths=$(length(layer.paths)), Out=$(layer.Out))")
+    mode = layer.shared_input ? ", shared_input=true" : ""
+    print(io, "PTLayer(paths=$(length(layer.paths)), Out=$(layer.Out)$mode)")
 end
 
 # ---------------------------------------------------------------------------
@@ -103,6 +115,11 @@ function (layer::PTLayer)(x::AbstractVector{T}) where {T<:WF3x1}
 
     npaths = length(paths)
 
+    if layer.shared_input
+        @assert length(x) == 1 "Shared-input PTLayer requires exactly one field."
+        # Read-only references to one source, not independent fields/parameters.
+        x = fill(x[1], npaths)
+    end
     @assert npaths == length(x) "x length must match paths."
     @assert length(W) == Out * npaths "W length must be Out*paths."
 
@@ -211,6 +228,18 @@ function DeltaRule!(layer::PTLayer, ::Identity, z::Vector{WF3x1}, d::Vector{T}, 
 
     @assert length(d) == Out "The length of d must be equal to Out."
     @assert length(delta) == length(z) "The length of delta must be equal to the length of z."
+
+    source_delta = delta
+    if layer.shared_input
+        @assert length(z) == 1 "Shared-input PTLayer requires exactly one field."
+        npaths = length(paths)
+        if length(layer._shared_delta) != npaths
+            layer._shared_delta = WF3x1[_alloc_result_wf(z[1]) for _ in 1:npaths]
+        end
+        z = fill(z[1], npaths)
+        delta = layer._shared_delta
+    end
+    @assert length(z) == length(paths) "z length must match paths."
 
     Nz = length(z)
     Nd = length(d)
@@ -353,6 +382,12 @@ function DeltaRule!(layer::PTLayer, ::Identity, z::Vector{WF3x1}, d::Vector{T}, 
         unpack_fermions!(delta, _ci_buf)
     end
 
+    if layer.shared_input
+        zero_wf!(source_delta[1])
+        for path_delta in delta
+            axpby!(1, path_delta, 1, source_delta[1])
+        end
+    end
     return nothing
 end
 
@@ -391,6 +426,10 @@ function gradient(layer::PTLayer, ::Identity, z::Vector{WF3x1}, d::Vector{T} ,  
     n=length(layer.W)
     npaths = length(paths)
 
+    if layer.shared_input
+        @assert length(z) == 1 "Shared-input PTLayer requires exactly one field."
+        z = fill(z[1], npaths)
+    end
     @assert length(z) == npaths "PTLayer gradient: length(z) must equal the number of paths. length(z)=$(length(z)), length(paths)=$(npaths)"
     @assert length(d) == Out "PTLayer gradient: length(d) must equal Out. length(d)=$(length(d)), Out=$Out"
     @assert length(W) == npaths*Out "The length of W must be equal to length(paths)*Out."
@@ -506,7 +545,8 @@ _shared_layer_gauge(layer::PTLayer) = layer.U
 
 function _to_cpu(layer::PTLayer)
     U_cpu = _to_cpu_gauge(layer.U)
-    new_layer = PTLayer(layer.paths, U_cpu, layer.Out, layer.activation)
+    new_layer = PTLayer(layer.paths, U_cpu, layer.Out, layer.activation;
+                        shared_input=layer.shared_input)
     W_cpu = _to_cpu_W(layer.W)
     new_layer.W = W_cpu
     return new_layer
@@ -514,7 +554,8 @@ end
 
 function _to_gpu(layer::PTLayer, blocks=nothing)
     U_gpu = _to_gpu_gauge(layer.U; blocks=blocks)
-    new_layer = PTLayer(layer.paths, U_gpu, layer.Out, layer.activation)
+    new_layer = PTLayer(layer.paths, U_gpu, layer.Out, layer.activation;
+                        shared_input=layer.shared_input)
     W_gpu = _to_gpu_W(layer.W)
     new_layer.W = W_gpu
     return new_layer
@@ -522,7 +563,8 @@ end
 
 function _to_gpu(layer::PTLayer, blocks, shared_U)
     U_gpu = shared_U === nothing ? _to_gpu_gauge(layer.U; blocks=blocks) : shared_U
-    new_layer = PTLayer(layer.paths, U_gpu, layer.Out, layer.activation)
+    new_layer = PTLayer(layer.paths, U_gpu, layer.Out, layer.activation;
+                        shared_input=layer.shared_input)
     W_gpu = _to_gpu_W(layer.W)
     new_layer.W = W_gpu
     return new_layer

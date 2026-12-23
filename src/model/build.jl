@@ -6,9 +6,13 @@
 Builds the 16x32 32-PT Ritz model architecture used by `train_lmp.jl`.
 This creates the layer objects only; checkpoint weights can then be loaded into
 them with `load_lmp_model(path; U, x, D)`.
+`tail_variant=:no_blockscalar` removes BlockScalar without adding a PT layer;
+the default `:blockscalar` retains the original architecture.
 """
 function build_lmp_32pt_layers(U, x, D; max_len::Int=4, num_eig::Int=4, block_r::Int=4, init_gpu::Bool=true,
-                             path_variant::Symbol=:long)
+                             path_variant::Symbol=:long, tail_variant::Symbol=:blockscalar)
+    tail_variant in (:blockscalar, :no_blockscalar) ||
+        throw(ArgumentError("Unsupported tail_variant: $tail_variant"))
     P = _default_lmp_paths(max_len; path_variant=path_variant)
     pl = length(P)
 
@@ -21,13 +25,14 @@ function build_lmp_32pt_layers(U, x, D; max_len::Int=4, num_eig::Int=4, block_r:
     Norm = NormLayer()
     Norm2 = NormLayer()
     Ritz = Ritz_Layer(D)
+    tail = tail_variant == :blockscalar ? [PT32, bs5] : [PT32]
 
     layers = [
         fe, dl,
         PT_layers[2:17]...,
         Norm,
         PT_layers[18:32]...,
-        PT32, bs5, Norm2, Ritz,
+        tail..., Norm2, Ritz,
     ]
 
     if init_gpu

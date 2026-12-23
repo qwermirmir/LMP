@@ -3,6 +3,7 @@ using LMP
 using Gaugefields
 using LatticeDiracOperators
 using LinearAlgebra
+using Random
 
 const DDAMG = LMP.DDalphaAMG
 
@@ -176,6 +177,64 @@ end
     @test field_distance(actual, expected) < 1e-11
 end
 
+@testset "inverse-SAP adaptive update can start from the current vector" begin
+    template, D = make_setup_mode_cpu_problem()
+    common = (
+        setup_mode=:inverse_sap,
+        verbose=false,
+        smoother=:vcycle,
+        nvcycle=1,
+        setup_smoother=:sap,
+        setup_sap_iters=1,
+        use_chirality=false,
+        precompute_coarse=false,
+    )
+    build(; kwargs...) = (Random.seed!(7);
+        DDAMG.setup_DDalphaAMG(D, template, 2, 1; common..., kwargs...))
+
+    omitted = build()
+    zero_guess = build(setup_update_guess=:zero)
+    current_guess = build(setup_update_guess=:current)
+    @test field_distance(omitted.test_vectors[1], zero_guess.test_vectors[1]) < 1e-12
+    @test field_distance(zero_guess.test_vectors[1], current_guess.test_vectors[1]) > 1e-6
+    @test all(isfinite, current_guess.test_vectors[1].f)
+
+    @test_throws ArgumentError build(setup_update_guess=:other)
+    @test_throws ArgumentError DDAMG.setup_DDalphaAMG(D, template, 2, 1;
+        merge(common, (setup_mode=:direct_near_null, setup_update_guess=:current))...)
+end
+
+@testset "setup_initial chooses the initial phase independently of the mode" begin
+    template, D = make_setup_mode_cpu_problem()
+    seed = similar(template)
+    DDAMG.random_fermion!(seed)
+    external = (
+        nsmooth=1,
+        verbose=false,
+        coarse_vectors=[seed],
+        smooth_external_vectors=true,
+        setup_smoother=:sap,
+        setup_sap_iters=2,
+        sap_schedule=:twocolor,
+        use_chirality=false,
+        precompute_coarse=false,
+        block_normalize=false,
+    )
+    smooth(; kwargs...) = DDAMG.setup_DDalphaAMG(D, template, 2, 1; external..., kwargs...)
+
+    for (mode, initial) in ((:direct_near_null, :homogeneous), (:inverse_sap, :inverse))
+        @test field_distance(smooth(setup_mode=mode).test_vectors[1],
+            smooth(setup_mode=mode, setup_initial=initial).test_vectors[1]) < 1e-12
+    end
+    @test field_distance(
+        smooth(setup_mode=:direct_near_null, setup_initial=:inverse).test_vectors[1],
+        smooth(setup_mode=:inverse_sap).test_vectors[1]) < 1e-12
+    @test field_distance(
+        smooth(setup_mode=:direct_near_null, setup_initial=:inverse).test_vectors[1],
+        smooth(setup_mode=:direct_near_null).test_vectors[1]) > 1e-6
+    @test_throws ArgumentError smooth(setup_mode=:direct_near_null, setup_initial=:other)
+end
+
 @testset "DDalphaAMG setup mode does not change solve defaults" begin
     @test DDAMG._amg_setup_defaults(:inverse_sap) == (
         vcycle_post_sap_iters=2,
@@ -252,4 +311,30 @@ end
         coarse_apply_counter=counter)
 
     @test counter[] == 4
+end
+
+@testset "Incremental coarse GMRES completes the last Arnoldi column" begin
+    template, _ = make_setup_mode_cpu_problem()
+    setup = DDAMG._amg_vector_setup(template, [template, template], 4, 2)
+    hopping = zeros(ComplexF64, 2, 2, 1, 4)
+    neighbors = ones(Int, 1, 4)
+    rhs = DDAMG.CoarseVector(ComplexF64[1, 0], 2, 1)
+
+    # The second step closes the Krylov space. Scaling the operator also
+    # makes the first Arnoldi remainder small even though the residual is large.
+    for scale in (1.0, 1e-4)
+        matrix = scale * ComplexF64[2 1; 1 2]
+        setup.coarse_stencil = DDAMG.CoarseStencilOperator(
+            2, 1, 1, 1, 1, 1, reshape(matrix, 2, 2, 1),
+            hopping, hopping, neighbors, neighbors)
+        result = DDAMG.coarse_gmres(setup, nothing, rhs;
+            maxiter=1, restart=2, tol=0.05, coarse_odd_even=false)
+        @test norm(rhs.data - matrix * result.data) < 1e-13
+    end
+
+    # A zero column cannot reduce this residual or supply a triangular pivot.
+    fill!(setup.coarse_stencil.self, 0)
+    result = DDAMG.coarse_gmres(setup, nothing, rhs;
+        maxiter=1, restart=2, tol=0.05, coarse_odd_even=false)
+    @test iszero(result.data)
 end
